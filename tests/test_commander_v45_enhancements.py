@@ -303,10 +303,12 @@ def test_html_and_cancel_cors_csrf_exact_ids(http):
         code, headers, html = http(route, headers=extension)
         assert code == 200 and viewer.CANCEL_CSRF_TOKEN.encode() in html
         assert 'Access-Control-Allow-Origin' not in headers
-        assert headers['Content-Security-Policy'] == "frame-ancestors 'none'"
+        assert headers['Content-Security-Policy'] == viewer.CSP
+        assert b'<meta name="wcc-csrf-token"' in html and b'<script src="/static/app.js" defer>' in html
+        assert b'<script>' not in html and b'<style>' not in html and b' style=' not in html
         code, headers, html = http(route, headers={'Host': 'attacker.example', **extension})
         assert viewer.CANCEL_CSRF_TOKEN.encode() not in html
-        assert headers['Content-Security-Policy'] == "frame-ancestors 'none'"
+        assert headers['Content-Security-Policy'] == viewer.CSP
         code, headers, _ = http(route + '?source=b&run=exact-run',
                                 headers={'Host': http.host.replace('127.0.0.1', 'localhost'), **extension})
         assert code == 302 and headers['Location'] == f'http://{http.host}{route}?source=b&run=exact-run'
@@ -493,8 +495,8 @@ def test_chain_priority_and_exact_master_scope(http, isolated, spawns, capsys):
 def test_extension_manifest_png_and_js():
     extension = ROOT / 'chrome-extension'
     manifest = json.loads((extension / 'manifest.json').read_text(encoding='utf-8'))
-    assert manifest['version'] == '1.0.16' and manifest['manifest_version'] == 3
-    assert manifest['permissions'] == ['storage', 'alarms', 'notifications']
+    assert manifest['version'] == '1.0.17' and manifest['manifest_version'] == 3
+    assert manifest['permissions'] == ['storage', 'alarms', 'notifications', 'webNavigation']
     assert manifest['host_permissions'] == ['http://127.0.0.1:18765/*']
     for file in ('background.js', 'content.js'):
         subprocess.run(['node', '--check', str(extension / file)], check=True, timeout=10)
@@ -522,7 +524,7 @@ function element() {
   return {
     listeners, dataset: {}, style: {}, classList: {toggle() {}, add() {}, remove() {}},
     addEventListener(name, fn) { listeners.set(name, fn); },
-    append() {}, add() {}, contains() { return false; }, focus() {},
+    append() {}, add() {}, replaceChildren() {}, contains() { return false; }, focus() {},
     getBoundingClientRect() { return {width: 200, height: 30, bottom: 30}; },
     querySelector(selector) {
       if (!children.has(selector)) children.set(selector, element());
@@ -558,10 +560,14 @@ def test_frontend_deep_link_stale_response_duration_and_filtered_groups(http, tm
     legacy('linked', state='failed', cleanup_state='pending', duration_sec=18)
     status, _, html = http('/web?source=b&run=linked')
     assert status == 200
-    html_path = tmp_path / 'viewer.html'
-    html_path.write_bytes(html)
+    status, headers, app = http('/static/app.js')
+    assert status == 200 and headers['Cache-Control'] == 'no-store'
+    app_path = tmp_path / 'app.js'
+    app_path.write_bytes(app)
     node_test(tmp_path, NODE_DOM + r"""
-const code = fs.readFileSync(process.argv[2], 'utf8').match(/<script>([\s\S]*)<\/script>/)[1];
+const code = fs.readFileSync(process.argv[2], 'utf8');
+const originalQuery = document.querySelector;
+document.querySelector = selector => selector.startsWith('meta') ? {content: process.argv[3]} : originalQuery(selector);
 const calls = [];
 const pending = new Map();
 const payloads = [];
@@ -617,7 +623,7 @@ vm.runInContext(code, ctx);
   assert.deepEqual(payloads, [{source: 'b', id: 'new'}]);
   console.log('PASS');
 })().catch(error => { console.error(error); process.exitCode = 1; });
-""", html_path)
+""", app_path, viewer.CANCEL_CSRF_TOKEN)
 
 
 def test_mv3_polling_storage_dedup_and_notification_click(tmp_path):
@@ -642,6 +648,7 @@ const chrome = {
     async create(name, options) { alarms.push([name, options.periodInMinutes]); },
   },
   runtime: {onInstalled: on('installed'), onStartup: on('startup'), onMessage: on('message')},
+  webNavigation: {onHistoryStateUpdated: on('navigate')},
   notifications: {
     onClicked: on('notification'),
     async create(id, options) {
@@ -653,7 +660,7 @@ const chrome = {
 };
 const wake = () => {
   const ctx = vm.createContext({
-    chrome, URLSearchParams, AbortSignal, console,
+    chrome, URLSearchParams, AbortSignal, console, crypto: require('node:crypto').webcrypto,
     fetch(url) { requests.push(new URL(url)); return fetchImpl(); },
   });
   vm.runInContext(code, ctx);
@@ -724,10 +731,14 @@ const chrome = {
     local: {get(keys, callback) { callback({}); }},
     onChanged: {addListener(fn) { onStorage = fn; }},
   },
-  runtime: {sendMessage() { assert.fail('Unexpected dispatch'); }},
+  runtime: {onMessage: {addListener() {}}, sendMessage(msg, done) {
+    assert.equal(msg.type, 'WCC_WORKTREE_PICKER');
+    done({ok: true, items: []});
+  }},
 };
 const ctx = vm.createContext({
   chrome, document, Option: function () {}, Event: function(type) { this.type = type; },
+  crypto: require('node:crypto').webcrypto, location: {pathname: '/app'}, window: {addEventListener() {}},
 });
 vm.runInContext(code, ctx);
 const fill = root.querySelector('#wcc-fill-progress').listeners.get('click');
@@ -790,6 +801,8 @@ print(json.dumps({'type':'turn.completed'}))
 ''', encoding='utf-8',
     )
     script = tools / 'commander_cli.py'
+    for helper in ('worktree_state.py', 'windows_job.py'):
+        shutil.copyfile(ROOT / helper, tools / helper)
     source = (ROOT / script.name).read_text(encoding='utf-8')
     win = f'cmd = [sys.executable, "-B", {str(fixture)!r}, meta["cwd"]]'
     linux = f'"/usr/bin/python3", "-B", {cli.to_wsl_path(str(fixture))!r}, meta["cwd"]'

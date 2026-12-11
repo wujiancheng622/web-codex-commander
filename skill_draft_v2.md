@@ -80,6 +80,14 @@ Use this channel for pipeline candidate lookups, read-only strategy/data reviews
 
 Use this channel when the task is outside `quant-manual-research` (for example: system/service diagnostics, design/document review against local repos, general codebase testing, or inspecting non-pipeline repos). Because remote MCP shell calls have short sync timeouts (3s on Desktop Commander, 10-30s on DevSpace), always launch Codex detached via `commander_cli.py` (which invokes native `codex.exe` on Windows and `/home/wjc/.local/bin/codex` in WSL2) and poll read-only status.
 
+### Isolated Windows worktree routing (v4.6)
+
+- Inspect the complete standalone `[CODEX_ROUTE_DIRECTIVE …]` header at the start of the message, after the optional MCP line. A `wt=` selector and a `req=wcc_wt_…` request ID must appear together exactly once. For a missing, duplicated, malformed or incompatible selector, stop and report the routing error.
+- Resolve the user-authorized repository and call `worktree-route --directive-header <exact header> --repo <authorized repository> --caller-scope web_skill`. Supply `--base <local branch>` when requested. Desktop Skill uses `desktop_skill` for both calls. Worktree dispatch uses native Windows Git and CLI, including for a Windows drive alias under `/mnt`.
+- After a successful route, call `exec-launch --channel win --caller-scope web_skill --request-id <original req> --worktree-id <returned ID>` with the requested execution options and prompt. Preserve the exact scope and request ID and omit `--cwd`. Retry with the same capsule and launch arguments. A route failure ends dispatch. Manual MCP and WSL-native worktree requests are rejected.
+- Report the worktree ID and actual checkout path with the launch receipt. For another Gemini conversation, the user selects the existing ID in the Worktree dropdown. Each new submission carries a fresh reserved request ID. An original-directory dispatch keeps the ordinary `wcc_…` request format without `wt=`.
+- On the local host, set `WCC_WORKTREE_ALLOWED_ROOTS` to a semicolon-separated list of exact authorized repository roots if the built-in list needs to be replaced. The native checkout and its Git common directory must both match the configured root.
+
 - **Routing rule**:
   - Choose `--channel win` for Windows research market service (`qmt_gate` read-only `8002`), Windows Scheduled Tasks, `D:\src\qmt_gate\.venv\Scripts\python.exe`, DPAPI/OCR, or fast multi-file scanning under `D:\`.
   - Choose `--channel wsl` for `/home/wjc/` native workspaces (such as `/home/wjc/src/github/etf`, `/home/wjc/src/github/tushare-official-client`), WSL venv (`/home/wjc/.local/share/codex-research-venv`), Linux tools (`redis-cli`, `ffmpeg`, `pdftotext`), or WSL timers.

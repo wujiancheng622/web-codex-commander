@@ -28,9 +28,13 @@ def main():
     rc_js, _, err_js = run_cmd(['node', '--check', str(ROOT / 'chrome-extension' / 'content.js')])
     assert rc_js == 0, f'node --check failed: {err_js}'
     manifest = json.loads((ROOT / 'chrome-extension' / 'manifest.json').read_text(encoding='utf-8'))
-    assert manifest['version'] == '1.0.16', f'bad version: {manifest["version"]}'
+    assert manifest['version'] == '1.0.17', f'bad version: {manifest["version"]}'
+    assert 'webNavigation' in manifest['permissions']
     js_src = (ROOT / 'chrome-extension' / 'content.js').read_text(encoding='utf-8')
     assert 'armedHref' in js_src and 'generateRequestId' in js_src and 'req=' in js_src and '127.0.0.1:18765/web' in js_src and 'WCC_CAPTURE_PROMPT' in js_src and 'mode-a' not in js_src
+    viewer = (ROOT / 'runs_viewer.py').read_text(encoding='utf-8')
+    assert '<script src="/static/app.js" defer>' in viewer and '<link rel="stylesheet" href="/static/app.css"' in viewer
+    assert '<script>' not in viewer and '<style>' not in viewer and ' style=' not in viewer
     results['syntax_and_extension'] = f'OK (v{manifest["version"]})'
 
     # 1a. Gate v4 PASS + target_snapshot_hash

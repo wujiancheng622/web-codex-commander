@@ -248,12 +248,13 @@ def invalidate_from(db, key: str, rows: list, start: int, reason: str) -> None:
 
 
 def stage_workspace(root: Path, stage: dict) -> str:
+    import worktree_state as wt
     config = stage.get('config', {})
     channel = config.get('channel', 'win') if stage['kind'] == 'codex_exec' else 'win'
     cwd = config.get('cwd', str(root))
     if channel == 'wsl' and cwd.startswith('/'):
-        return cli.workspace_key(cwd, channel)
-    return cli.workspace_key(path_at(root, cwd), channel)
+        return wt.enclosing_checkout(cwd, channel)
+    return wt.enclosing_checkout(path_at(root, cwd), channel)
 
 
 def human_blocker(db, root: Path, stages: list, index: int) -> dict | None:
@@ -284,6 +285,60 @@ def subprocess_receipt(argv: list[str], cwd: Path, *, timeout: float = 60):
                           **cli.hidden_process_options())
 
 
+def writable_process(argv, cwd, attempt, timeout):
+    import tempfile
+    import worktree_state as wt
+    from windows_job import Job
+
+    workspace = wt.enclosing_checkout(str(cwd), 'win')
+    run_id = 'pipeline-shell-' + attempt
+    with cli.state_transaction() as db:
+        workspace = wt.registered_checkout_key(db, str(cwd), 'win', workspace)
+        managed = wt.check_launch(db, workspace, {})
+        if cli.workspace_blocker(db, workspace) or cli.queue_head(db, workspace):
+            raise cli.CliError('workspace_locked', 'Checkout is occupied or queued')
+        now = time.time()
+        _, ctime = cli.get_win_process_info(os.getpid())
+        data = dict(state='running', cleanup_state='failed', worker_pid=os.getpid(), worker_ctime=ctime)
+        meta = dict(internal_pipeline_process=True, run_id=run_id, cwd=str(cwd))
+        db.execute('INSERT INTO runs VALUES(?,NULL,?, ?, ?, ?,NULL,?,?,?,?)',
+                   (run_id, workspace, 'build', 'running', 'failed', now, now, encode(meta), encode(data)))
+        db.execute('INSERT INTO workspace_locks VALUES(?,?,?,?,?,?,?)',
+                   (workspace, run_id, os.getpid(), ctime, 'active', now, now))
+        if managed:
+            db.execute('INSERT INTO worktree_runs VALUES(?,?,?,?,?)',
+                       (run_id, managed['worktree_id'], managed['creation_generation'], managed['worktree_path'], now))
+    job = None
+    verified, code = False, None
+    try:
+        job = Job()
+        with open(os.devnull, 'rb') as stdin, tempfile.TemporaryFile() as stdout, tempfile.TemporaryFile() as stderr:
+            job.start(argv, cwd, wt.git_env(worker=True) if managed else os.environ, stdin, stdout, stderr)
+            if not job.wait_slice(timeout):
+                raise subprocess.TimeoutExpired(argv, timeout)
+            code = job.returncode
+            streams = []
+            for stream in (stdout, stderr):
+                stream.seek(max(0, stream.seek(0, os.SEEK_END) - 16384))
+                streams.append(stream.read().decode('utf-8', 'replace'))
+            return subprocess.CompletedProcess(argv, code, *streams)
+    finally:
+        if job is not None:
+            try:
+                verified = job.verify_empty()
+            finally:
+                job.close()
+        with cli.state_transaction() as db:
+            data.update(state='succeeded' if code == 0 and verified else 'failed',
+                        cleanup_state='verified' if verified else 'failed', job_active_processes=0 if verified else None)
+            db.execute('UPDATE runs SET state=?,cleanup_state=?,status_json=?,updated_ts=? WHERE run_id=?',
+                       (data['state'], data['cleanup_state'], encode(data), time.time(), run_id))
+            if verified:
+                db.execute('DELETE FROM workspace_locks WHERE owner_run_id=?', (run_id,))
+        if not verified:
+            raise cli.CliError('worker_cleanup_required', 'Pipeline Job process exit could not be verified', 1)
+
+
 def decode_receipt(proc):
     try:
         data = json.loads(proc.stdout)
@@ -298,8 +353,8 @@ def run_stage(root: Path, stage: dict, key: str, attempt: str) -> tuple[str, dic
     if kind == 'manual_mcp_ref':
         return 'COMPLETED', {'task_id': config['task_id'], 'result_tier': config['result_tier']}
     if kind == 'shell':
-        proc = subprocess_receipt(config.get('argv', config.get('command')), Path(path_at(root, config.get('cwd', '.'))),
-                                  timeout=config.get('timeout', 60))
+        proc = writable_process(config.get('argv', config.get('command')), Path(path_at(root, config.get('cwd', '.'))),
+                                attempt, config.get('timeout', 60))
         receipt = {'exit_code': proc.returncode, 'stdout': proc.stdout[-4000:], 'stderr': proc.stderr[-4000:]}
         return ('COMPLETED' if proc.returncode == 0 else 'HOLD_TECHNICAL'), receipt
 
@@ -317,7 +372,8 @@ def run_stage(root: Path, stage: dict, key: str, attempt: str) -> tuple[str, dic
         if option in CONFIG_PATHS[kind]:
             value = path_at(root, value)
         argv.extend(('--' + option.replace('_', '-'), str(value)))
-    proc = subprocess_receipt(argv, root)
+    proc = (writable_process(argv, root, attempt, 60) if kind == 'gate_eval' and config.get('session_file')
+            else subprocess_receipt(argv, root))
     data = decode_receipt(proc)
     if not data:
         return 'INFRA_FAILURE', {'reason': 'missing_process_receipt', 'exit_code': proc.returncode, 'stderr': proc.stderr[-4000:]}
@@ -464,7 +520,7 @@ def advance(args) -> dict:
                     if human_blocker(db, root, definitions, index):
                         return view(db, key)
                 elif (input_hash == row['input_manifest_hash']
-                      and receipt.get('error', {}).get('code') != 'workspace_locked'):
+                      and receipt.get('error', {}).get('code') not in ('workspace_locked', 'worktree_busy')):
                     return view(db, key)
                 elif receipt.get('error', {}).get('code') == 'workspace_locked':
                     if cli.workspace_blocker(db, stage_workspace(root, stage)):
@@ -503,6 +559,8 @@ def advance(args) -> dict:
 
         try:
             state, receipt = run_stage(root, stage, key, attempt)
+        except cli.CliError as exc:
+            state, receipt = 'HOLD_TECHNICAL', {'error': {'code': exc.code, 'message': exc.message}}
         except subprocess.TimeoutExpired:
             state, receipt = 'HOLD_TECHNICAL', {'reason': 'attempt_timeout',
                                                'next_action': 'Verify process cleanup before creating a replacement attempt.'}

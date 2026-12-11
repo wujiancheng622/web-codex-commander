@@ -1,3 +1,12 @@
+.wcc-worktree-select {
+  width: 100%;
+  max-width: min(100%, calc(100vw - 44px));
+  text-overflow: ellipsis;
+}
+
+#web-codex-commander-root [hidden] {
+  display: none !important;
+}
 #web-codex-commander-toggle {
   position: fixed;
   top: 50%;

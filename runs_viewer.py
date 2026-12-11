@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import argparse
 from concurrent.futures import Future, TimeoutError
-from contextlib import closing, nullcontext
+from contextlib import closing, contextmanager, nullcontext
 import datetime
 import hashlib
 import hmac
@@ -30,6 +30,7 @@ import urllib.parse
 import urllib.request
 
 import commander_cli as cli
+import worktree_state as wt
 
 COMMANDER_ROOT = Path(__file__).resolve().parent
 RUNS_DIR = COMMANDER_ROOT / 'runs'
@@ -44,11 +45,17 @@ SAFE_ID_RE = re.compile(r'^[A-Za-z0-9_.\-\u4e00-\u9fff]+$')
 SAFE_REQ_ID_RE = re.compile(r'^wcc_[A-Za-z0-9_\-]{4,64}$')
 HTML_ROUTES = frozenset(('/', '/index.html', '/web', '/web/', '/desktop', '/desktop/'))
 CANCEL_CSRF_TOKEN = secrets.token_urlsafe(32)
+CSP = ("default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; "
+       "connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'")
+HOST_PROTECTED = frozenset(('/api/runs', '/api/run', '/api/worktrees', '/api/worktree-diff', '/api/worktree-ops'))
+STATIC = {'/static/app.js': ('application/javascript; charset=utf-8', 'app.js'),
+          '/static/app.css': ('text/css; charset=utf-8', 'app.css')}
 MAX_CANCEL_BYTES = 4096
 CANCEL_WAIT_SEC = 26
 CANCEL_LOCK = threading.Lock()
 CANCELLATIONS: dict[tuple[str, str], Future] = {}
 OUTPUT_LOCK = threading.Lock()
+WORKTREE_PROBE_SLOTS = threading.BoundedSemaphore(4)
 OUTPUT_BASELINES: dict[tuple[str, str], tuple[int, float]] = {}
 CHAIN_SUFFIX = re.compile(r'_(?:r[123]|s2|build|audit|fix|verify)$')
 STAGE_ROUND_RE = re.compile(r'(?:^|[_\-])r([1-9]\d*)(?:$|[_\-])', re.IGNORECASE)
@@ -242,6 +249,8 @@ def b_records(conn) -> list[tuple[Path, dict, dict]]:
             run_id = row['run_id']
             indexed.add(run_id)
             meta = {**json.loads(row['meta_json']), 'workspace_key': row['workspace_key']}
+            if meta.get('internal_pipeline_process'):
+                continue
             records.append((RUNS_DIR / run_id, meta, json.loads(row['status_json'])))
     if RUNS_DIR.is_dir():
         for entry in RUNS_DIR.iterdir():
@@ -355,6 +364,7 @@ def list_channel_b_runs() -> list[dict]:
             'caller_scope': meta.get('caller_scope') or '',
             'workspace_key': run_workspace(meta, status),
             'chain_id': meta.get('chain_id'),
+            'worktree_id': meta.get('worktree_id'),
             'task_mode': task_mode,
             'stage_label': _extract_stage_label(entry.name, req_id, task_mode),
             'prompt_headline': prompt_headline,
@@ -471,13 +481,16 @@ def assign_chain_keys(items: list[dict]) -> None:
                 item['chain_key'] = match
                 break
     # Annotate chronological split round index/total per logical request chain
-    split_groups: dict[str, list[dict]] = {}
+    split_groups: dict[tuple[str | None, str], list[dict]] = {}
     for item in items:
         ck = item.get('chain_key') or f"{item['source']}:{item['id']}"
+        if item.get('worktree_id'):
+            item['chain_label'] = ck
+            ck = item['chain_key'] = json.dumps([item['worktree_id'], ck], ensure_ascii=False)
         req_id = (item.get('request_id') or '').strip()
         base_req = CHAIN_SUFFIX.sub('', req_id) if req_id.startswith('wcc_') else ''
         gkey = f'chain:{ck}' if item.get('chain_id') else (f'req:{base_req}' if base_req else f'chain:{ck}')
-        split_groups.setdefault(gkey, []).append(item)
+        split_groups.setdefault((item.get('worktree_id'), gkey), []).append(item)
     for group_items in split_groups.values():
         group_items.sort(key=lambda x: (float(x.get('created_ts') or 0.0), str(x.get('id') or '')))
         total = len(group_items)
@@ -596,6 +609,8 @@ def get_run_detail(source: str, run_id: str) -> dict | None:
             'effort': meta.get('effort') or status.get('effort') or '',
             'cwd': meta.get('cwd') or status.get('cwd') or '',
             'request_id': meta.get('request_id') or '',
+            'worktree_id': meta.get('worktree_id'),
+            'chain_id': meta.get('chain_id'),
             'task_mode': meta.get('task_mode') or '',
             'deadline': meta.get('deadline'),
             'created_at': _fmt_ts(meta.get('created_ts') or status.get('created_ts')),
@@ -713,219 +728,8 @@ HTML_PAGE = r"""<!DOCTYPE html>
 <meta charset="UTF-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
 <title>Codex 指挥台 · 指令与原始输出透明审计</title>
-<style>
-  :root {
-    --bg: #0c0f16;
-    --panel: #131823;
-    --card: #181f2e;
-    --card-hover: #1f283b;
-    --border: #253047;
-    --text: #e6edf7;
-    --muted: #8b9bb4;
-    --accent: #3b82f6;
-    --accent-soft: rgba(59,130,246,0.16);
-    --green: #22c55e;
-    --red: #ef4444;
-    --amber: #f59e0b;
-    --mono: "Cascadia Code", "JetBrains Mono", Consolas, "Microsoft YaHei Mono", monospace;
-  }
-  * { box-sizing: border-box; }
-  html, body {
-    margin: 0; padding: 0; height: 100%; overflow: hidden;
-    background: var(--bg); color: var(--text);
-    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Microsoft YaHei", sans-serif;
-    font-size: 13px;
-  }
-  .app { display: flex; height: 100vh; width: 100vw; }
-
-  /* Left Sidebar */
-  .sidebar {
-    width: 380px; min-width: 260px; max-width: 680px; flex-shrink: 0;
-    background: var(--panel); border-right: 1px solid var(--border);
-    display: flex; flex-direction: column; height: 100%;
-  }
-  .resizer {
-    width: 5px; cursor: col-resize; background: transparent; flex-shrink: 0;
-    transition: background 0.15s;
-  }
-  .resizer:hover, .resizer.dragging { background: rgba(59,130,246,0.55); }
-  .side-head {
-    padding: 14px 14px 10px; border-bottom: 1px solid var(--border);
-    display: flex; flex-direction: column; gap: 10px;
-  }
-  .brand {
-    display: flex; align-items: center; justify-content: space-between; gap: 8px;
-  }
-  .brand-title { font-size: 14px; font-weight: 700; color: #f8fafc; letter-spacing: 0.2px; }
-  .brand-sub { font-size: 11px; color: var(--muted); margin-top: 2px; }
-  .btn {
-    background: var(--card); color: var(--text); border: 1px solid var(--border);
-    border-radius: 6px; padding: 5px 10px; font-size: 12px; cursor: pointer;
-    transition: background 0.12s, border-color 0.12s; white-space: nowrap;
-  }
-  .btn:hover { background: var(--card-hover); border-color: #3b4d70; }
-  .btn-primary { background: var(--accent); border-color: #60a5fa; color: #fff; font-weight: 600; }
-  .btn-primary:hover { background: #2563eb; }
-  .btn.active { background: var(--accent-soft); border-color: var(--accent); color: #93c5fd; }
-
-  .search-box {
-    width: 100%; background: #0b0e14; color: var(--text);
-    border: 1px solid var(--border); border-radius: 7px;
-    padding: 7px 10px; font-size: 12px; outline: none;
-  }
-  .search-box:focus { border-color: var(--accent); }
-  .filter-row { display: flex; gap: 6px; align-items: center; justify-content: space-between; }
-  .pills { display: flex; gap: 5px; }
-  .pill {
-    background: transparent; color: var(--muted); border: 1px solid var(--border);
-    border-radius: 999px; padding: 3px 9px; font-size: 11px; cursor: pointer;
-  }
-  .pill.active { background: var(--accent-soft); color: #93c5fd; border-color: var(--accent); font-weight: 600; }
-  .auto-label { display: flex; align-items: center; gap: 4px; font-size: 11px; color: var(--muted); cursor: pointer; }
-  .auto-label input { accent-color: var(--accent); margin: 0; }
-
-  .run-list {
-    flex: 1; overflow-y: auto; padding: 8px; display: flex; flex-direction: column; gap: 6px;
-  }
-  .run-item {
-    background: var(--card); border: 1px solid var(--border); border-radius: 8px;
-    padding: 9px 10px; cursor: pointer; transition: border-color 0.12s, background 0.12s;
-    display: flex; flex-direction: column; gap: 5px;
-  }
-  .run-item:hover { background: var(--card-hover); border-color: #3b4d70; }
-  .run-item.selected { background: #1a253b; border-color: var(--accent); box-shadow: inset 3px 0 0 var(--accent); }
-  .run-top { display: flex; align-items: center; justify-content: space-between; gap: 6px; }
-  .run-id {
-    font-family: var(--mono); font-size: 11.5px; font-weight: 600; color: #f1f5f9;
-    overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
-  }
-  .badge {
-    font-size: 10.5px; font-weight: 600; padding: 1px 7px; border-radius: 999px;
-    border: 1px solid transparent; white-space: nowrap;
-  }
-  .st-succeeded { background: rgba(34,197,94,0.14); color: #4ade80; border-color: rgba(34,197,94,0.35); }
-  .st-running, .st-starting { background: rgba(59,130,246,0.18); color: #60a5fa; border-color: rgba(59,130,246,0.45); }
-  .st-failed, .st-timed_out, .st-finished_unverified { background: rgba(239,68,68,0.15); color: #f87171; border-color: rgba(239,68,68,0.35); }
-  .st-cancelled, .st-recorded, .st-unknown { background: rgba(148,163,184,0.14); color: #cbd5e1; border-color: rgba(148,163,184,0.3); }
-
-  .run-meta { display: flex; flex-wrap: wrap; gap: 6px; font-size: 11px; color: var(--muted); }
-  .run-preview {
-    font-size: 11.5px; color: #cbd5e1; line-height: 1.45;
-    display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; overflow: hidden;
-    word-break: break-word;
-  }
-  .run-list.expanded-previews .run-preview {
-    display: block; -webkit-line-clamp: unset; overflow: visible; white-space: pre-wrap;
-  }
-  .preview-tag {
-    display: inline-block; font-size: 10px; font-weight: 600; padding: 0 5px;
-    border-radius: 4px; margin-right: 5px; vertical-align: 1px;
-  }
-  .preview-tag-user { background: rgba(245,158,11,0.16); color: #fbbf24; border: 1px solid rgba(245,158,11,0.35); }
-  .preview-tag-browser { background: rgba(34,197,94,0.16); color: #4ade80; border: 1px solid rgba(34,197,94,0.4); }
-  .preview-tag-codex { background: rgba(148,163,184,0.12); color: #94a3b8; border: 1px solid rgba(148,163,184,0.25); }
-  .run-stage-row { display: flex; flex-wrap: wrap; align-items: center; gap: 5px; }
-  .stage-pill {
-    font-size: 10.5px; font-weight: 600; padding: 1px 6px; border-radius: 5px;
-    background: rgba(99,102,241,0.18); color: #a5b4fc; border: 1px solid rgba(99,102,241,0.42);
-    white-space: nowrap;
-  }
-  .stage-pill-single {
-    font-size: 10.5px; font-weight: 600; padding: 1px 6px; border-radius: 5px;
-    background: rgba(59,130,246,0.14); color: #93c5fd; border: 1px solid rgba(59,130,246,0.32);
-    white-space: nowrap;
-  }
-  .run-sub-prompt {
-    font-size: 11px; color: #93c5fd; line-height: 1.35;
-    overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
-  }
-
-  /* User Original Prompt Banner */
-  .user-prompt-box {
-    margin: 10px 10px 0 10px; background: var(--panel);
-    border: 1px solid rgba(245,158,11,0.38); border-radius: 10px;
-    display: flex; flex-direction: column; flex-shrink: 0; overflow: hidden;
-  }
-  .user-prompt-box.missing { border-color: var(--border); }
-  .user-prompt-head {
-    padding: 7px 12px; background: rgba(245,158,11,0.08);
-    border-bottom: 1px solid rgba(245,158,11,0.22);
-    display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap;
-  }
-  .user-prompt-box.missing .user-prompt-head {
-    background: #141a26; border-bottom: none;
-  }
-  .user-prompt-body {
-    max-height: 180px; overflow: auto; padding: 10px 14px; background: #0d1119;
-  }
-  .user-prompt-box.collapsed .user-prompt-body { display: none; }
-  .user-prompt-box.collapsed .user-prompt-head { border-bottom: none; }
-  .user-prompt-hint { font-size: 11.5px; color: var(--muted); }
-
-  /* Right Detail Area */
-  .main { flex: 1; display: flex; flex-direction: column; height: 100%; min-width: 0; }
-  .topbar {
-    padding: 12px 16px; background: var(--panel); border-bottom: 1px solid var(--border);
-    display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap;
-  }
-  .meta-group { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
-  .detail-title {
-    display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
-    font-family: var(--mono); font-size: 13.5px; font-weight: 700; color: #f8fafc;
-  }
-  .detail-sub {
-    display: flex; flex-wrap: wrap; gap: 12px; font-size: 11.5px; color: var(--muted);
-  }
-  .detail-sub span strong { color: #cbd5e1; font-weight: 600; }
-  .toolbar { display: flex; gap: 6px; align-items: center; }
-  .badge.output-silent { background: #3b2b14; color: #ffd180; }
-  .chain-heading { padding: 8px 12px; font-size: 12px; overflow-wrap: anywhere; }
-
-  .split {
-    flex: 1; display: grid; grid-template-columns: 1fr 1fr; gap: 10px;
-    padding: 10px; min-height: 0; overflow: hidden;
-  }
-  .split.stacked { grid-template-columns: 1fr; grid-template-rows: 1fr 1fr; }
-
-  .pane {
-    background: var(--panel); border: 1px solid var(--border); border-radius: 10px;
-    display: flex; flex-direction: column; min-height: 0; overflow: hidden;
-  }
-  .pane-head {
-    padding: 9px 12px; background: #161d2b; border-bottom: 1px solid var(--border);
-    display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap;
-  }
-  .pane-title { font-size: 12.5px; font-weight: 700; color: #f8fafc; display: flex; align-items: center; gap: 6px; }
-  .pane-stats { font-size: 11px; color: var(--muted); font-family: var(--mono); }
-  .pane-path {
-    padding: 5px 12px; background: #0e131d; border-bottom: 1px solid #1e273a;
-    font-family: var(--mono); font-size: 11px; color: #7c90b0;
-    overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
-  }
-  .pane-body {
-    flex: 1; overflow: auto; padding: 12px 14px; background: #0b0e14;
-  }
-  .raw-pre {
-    margin: 0; white-space: pre-wrap; word-break: break-word;
-    font-family: var(--mono); font-size: 12.5px; line-height: 1.62; color: #e2e8f0;
-  }
-  .empty-state {
-    height: 100%; display: flex; flex-direction: column; align-items: center; justify-content: center;
-    color: var(--muted); gap: 8px; text-align: center; padding: 24px;
-  }
-  .tab-bar { display: flex; gap: 4px; }
-  .tab-btn {
-    background: transparent; color: var(--muted); border: 1px solid var(--border);
-    border-radius: 5px; padding: 2px 8px; font-size: 11px; cursor: pointer;
-  }
-  .tab-btn.active { background: var(--accent-soft); color: #93c5fd; border-color: var(--accent); font-weight: 600; }
-  .toast {
-    position: fixed; bottom: 16px; right: 18px; background: #1e293b; color: #f8fafc;
-    border: 1px solid var(--accent); border-radius: 8px; padding: 8px 14px; font-size: 12px;
-    box-shadow: 0 8px 24px rgba(0,0,0,0.45); opacity: 0; pointer-events: none; transition: opacity 0.18s;
-  }
-  .toast.show { opacity: 1; }
-</style>
+<link rel="stylesheet" href="/static/app.css" />
+<meta name="wcc-csrf-token" content="__WCC_CANCEL_TOKEN__" />
 </head>
 <body>
 <div class="app">
@@ -938,10 +742,10 @@ HTML_PAGE = r"""<!DOCTYPE html>
         </div>
         <button class="btn" id="btn-refresh" title="立即刷新列表与当前任务">🔄 刷新</button>
       </div>
-      <div class="pills" id="origin-nav" style="gap:6px;">
-        <a class="pill" data-origin="web" href="/web" style="text-decoration:none;">🌐 网页端</a>
-        <a class="pill" data-origin="desktop" href="/desktop" style="text-decoration:none;">🖥️ 桌面端</a>
-        <a class="pill" data-origin="all" href="/" style="text-decoration:none;">全部</a>
+      <div class="pills" id="origin-nav">
+        <a class="pill" data-origin="web" href="/web">🌐 网页端</a>
+        <a class="pill" data-origin="desktop" href="/desktop">🖥️ 桌面端</a>
+        <a class="pill" data-origin="all" href="/">全部</a>
       </div>
       <input class="search-box" id="search-input" type="search" placeholder="搜索任务 ID、目录、模型或指令关键词..." />
       <div class="filter-row">
@@ -951,7 +755,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
           <button class="pill" data-src="a">量化沙盒</button>
           <button class="pill" data-src="queue">排队</button>
         </div>
-        <div style="display:flex;align-items:center;gap:8px;">
+        <div class="inline-controls">
           <button class="pill" id="btn-expand-list" title="在左侧列表中展开/折叠完整提示词摘要">展开摘要</button>
           <label class="auto-label" title="每 5 秒自动同步运行中任务的状态与输出">
             <input type="checkbox" id="chk-auto" checked />
@@ -979,6 +783,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
         <div class="detail-sub" id="detail-sub">这里会原文对照展示：Gemini 实际发给 Codex 的 prompt.txt，以及 Codex 实际返回的 codex_report.md。</div>
       </div>
       <div class="toolbar">
+        <button class="btn" id="btn-worktrees">Worktrees</button>
         <button class="btn" id="btn-cancel" hidden>取消任务</button>
         <button class="btn" id="btn-layout" title="切换左右分栏 / 上下分栏">◫ 左右对照</button>
         <button class="btn" id="btn-wrap" title="切换自动换行">↩ 自动换行: 开</button>
@@ -991,7 +796,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
           <span>🗣️ 我输入给 Gemini 的原始提示词</span>
           <span class="user-prompt-hint" id="user-prompt-hint"></span>
         </div>
-        <div style="display:flex;align-items:center;gap:8px;">
+        <div class="inline-controls">
           <span class="pane-stats" id="user-prompt-stats">—</span>
           <button class="btn" id="btn-copy-user-prompt">📋 复制原话</button>
           <button class="btn" id="btn-toggle-user-prompt">展开</button>
@@ -1006,7 +811,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
       <section class="pane">
         <div class="pane-head">
           <div class="pane-title">📤 Gemini 实际下发给 Codex 的指令原文</div>
-          <div style="display:flex;align-items:center;gap:8px;">
+          <div class="inline-controls">
             <span class="pane-stats" id="prompt-stats">—</span>
             <button class="btn" id="btn-copy-prompt">📋 复制指令</button>
           </div>
@@ -1020,7 +825,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
       <section class="pane">
         <div class="pane-head">
           <div class="pane-title">📥 Codex 实际返回的原始输出</div>
-          <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+          <div class="inline-controls wrap-controls">
             <div class="tab-bar" id="output-tabs">
               <button class="tab-btn active" data-tab="report">最终报告 (codex_report.md)</button>
               <button class="tab-btn" data-tab="stdout">实时流 (stdout)</button>
@@ -1038,451 +843,26 @@ HTML_PAGE = r"""<!DOCTYPE html>
     </div>
   </main>
 </div>
+<dialog class="worktree-drawer" id="worktree-drawer" aria-labelledby="worktree-title">
+  <header class="inline-controls">
+    <h2 id="worktree-title">Worktrees</h2>
+    <button class="btn" id="worktree-refresh">刷新</button>
+    <button class="btn" id="worktree-close">关闭</button>
+  </header>
+  <p id="worktree-message" aria-live="polite"></p>
+  <div id="worktree-items"></div>
+</dialog>
+<dialog class="worktree-confirm" id="worktree-confirm" aria-labelledby="worktree-confirm-title">
+  <h2 id="worktree-confirm-title"></h2>
+  <pre id="worktree-confirm-snapshot"></pre>
+  <div class="inline-controls">
+    <button class="btn" id="worktree-confirm-submit">确认</button>
+    <button class="btn" id="worktree-confirm-close">返回</button>
+  </div>
+</dialog>
 <div class="toast" id="toast"></div>
 
-<script>
-const PAGE_ORIGIN = location.pathname.startsWith('/web')
-  ? 'web'
-  : (location.pathname.startsWith('/desktop') ? 'desktop' : 'all');
-
-(() => {
-  const titleEl = document.getElementById('brand-title');
-  const subEl = document.getElementById('brand-sub');
-  if (PAGE_ORIGIN === 'web') {
-    document.title = '🌐 Gemini 网页端 · Codex 审计台';
-    titleEl.textContent = '🌐 Gemini 网页端 · Codex 审计';
-    subEl.textContent = '仅展示 Chrome 网页端派发记录 · 100% 原始文件直读';
-  } else if (PAGE_ORIGIN === 'desktop') {
-    document.title = '🖥️ Antigravity 桌面端 · Codex 审计台';
-    titleEl.textContent = '🖥️ Antigravity 桌面端 · Codex 审计';
-    subEl.textContent = '仅展示本地桌面端派发记录 · 100% 原始文件直读';
-  }
-  document.querySelectorAll('#origin-nav .pill').forEach(a => {
-    a.classList.toggle('active', a.dataset.origin === PAGE_ORIGIN);
-  });
-})();
-
-const state = {
-  runs: [],
-  filterSource: 'all',
-  query: '',
-  selectedKey: null,
-  detailRequest: 0,
-  groupChains: false,
-  cancelling: new Set(),
-  detail: null,
-  outputTab: 'report',
-  stacked: false,
-  wrap: true,
-  expandList: false,
-  userPromptCollapsed: false,
-};
-const CANCEL_TOKEN = '__WCC_CANCEL_TOKEN__';
-
-const elList = document.getElementById('run-list');
-const elSearch = document.getElementById('search-input');
-const elDetailTitle = document.getElementById('detail-title');
-const elDetailSub = document.getElementById('detail-sub');
-const elCancel = document.getElementById('btn-cancel');
-const elUserBox = document.getElementById('user-prompt-box');
-const elUserHint = document.getElementById('user-prompt-hint');
-const elUserStats = document.getElementById('user-prompt-stats');
-const elUserContent = document.getElementById('user-prompt-content');
-const elBtnToggleUser = document.getElementById('btn-toggle-user-prompt');
-const elPromptPath = document.getElementById('prompt-path');
-const elPromptStats = document.getElementById('prompt-stats');
-const elPromptContent = document.getElementById('prompt-content');
-const elOutputPath = document.getElementById('output-path');
-const elOutputStats = document.getElementById('output-stats');
-const elOutputContent = document.getElementById('output-content');
-const elSplit = document.getElementById('split-view');
-const elToast = document.getElementById('toast');
-
-function showToast(msg) {
-  elToast.textContent = msg;
-  elToast.classList.add('show');
-  clearTimeout(showToast._t);
-  showToast._t = setTimeout(() => elToast.classList.remove('show'), 1800);
-}
-
-function esc(s) {
-  return String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
-}
-
-function fmtStats(text, bytes, truncated) {
-  if (!text) return '0 字';
-  const lines = text.split('\n').length;
-  const kb = (bytes / 1024).toFixed(1);
-  return `${text.length.toLocaleString()} 字 · ${lines} 行 · ${kb} KB${truncated ? ' (已截断)' : ''}`;
-}
-
-function stateBadge(st) {
-  const safe = esc(st || 'unknown');
-  const cls = ['succeeded','running','starting','failed','timed_out','cancelled','finished_unverified','recorded'].includes(st) ? `st-${st}` : 'st-unknown';
-  return `<span class="badge ${cls}">${safe}</span>`;
-}
-
-function outputBadge(run) {
-  return run.output_silent ? '<span class="badge output-silent">输出静默 ≥10 分钟</span>' : '';
-}
-
-function stageBadge(run) {
-  const idx = Number(run.split_index || 0);
-  const total = Number(run.split_total || 0);
-  const stage = run.stage_label || '';
-  if (total > 1 && idx > 0) {
-    const text = stage ? `拆分第 ${idx}/${total} 轮 · ${stage}` : `拆分第 ${idx}/${total} 轮`;
-    return `<span class="stage-pill">${esc(text)}</span>`;
-  }
-  if (stage) {
-    return `<span class="stage-pill-single">${esc(stage)}</span>`;
-  }
-  return '';
-}
-
-function filteredRuns() {
-  const q = state.query.trim().toLowerCase();
-  return state.runs.filter(r => {
-    if (state.filterSource !== 'all' && r.source !== state.filterSource) return false;
-    if (!q) return true;
-    return [r.id, r.cwd, r.model, r.effort, r.state, r.preview, r.request_id, r.stage_label, r.prompt_headline]
-      .some(v => String(v || '').toLowerCase().includes(q));
-  });
-}
-
-function renderList() {
-  const list = filteredRuns();
-  if (!list.length) {
-    elList.innerHTML = '<div class="empty-state">没有匹配的 Codex 任务记录</div>';
-    return;
-  }
-  const renderRun = r => {
-    const key = `${r.source}:${r.id}`;
-    const sel = key === state.selectedKey ? ' selected' : '';
-    const dur = r.elapsed_sec != null ? `${r.elapsed_sec}s` : '—';
-    const modelTag = r.model ? `${r.model}${r.effort ? '·' + r.effort : ''}` : r.channel;
-    const tagHtml = r.preview_kind === 'browser'
-      ? '<span class="preview-tag preview-tag-browser">原版直采</span>'
-      : (r.preview_kind === 'user'
-        ? '<span class="preview-tag preview-tag-user">我的原话</span>'
-        : '<span class="preview-tag preview-tag-codex">下发指令</span>');
-    const stageHtml = stageBadge(r);
-    const subPromptHtml = (r.preview_kind !== 'codex' && r.prompt_headline)
-      ? `<div class="run-sub-prompt" title="${esc(r.prompt_headline)}">↳ 内部下发：${esc(r.prompt_headline)}</div>`
-      : '';
-    return `
-      <div class="run-item${sel}" data-key="${esc(key)}">
-        <div class="run-top">
-          <span class="run-id" title="${esc(r.id)}">${esc(r.id)}</span>
-          ${stateBadge(r.state)} ${outputBadge(r)}
-        </div>
-        ${stageHtml ? `<div class="run-stage-row">${stageHtml}</div>` : ''}
-        <div class="run-meta">
-          <span>${esc(r.source_label)}</span>
-          <span>${esc(modelTag)}</span>
-          <span>${esc(dur)}</span>
-          <span>${esc(r.created_at)}</span>
-        </div>
-        ${subPromptHtml}
-        <div class="run-preview" title="${esc(r.preview || '')}">${tagHtml}${esc(r.preview || '(无指令预览)')}</div>
-      </div>
-    `;
-  };
-  if (!state.groupChains) {
-    elList.innerHTML = list.map(renderRun).join('');
-    return;
-  }
-  const groups = new Map();
-  for (const run of list) {
-    if (!groups.has(run.chain_key)) groups.set(run.chain_key, []);
-    groups.get(run.chain_key).push(run);
-  }
-  elList.innerHTML = Array.from(groups, ([key, runs]) =>
-    `<section><div class="chain-heading">${esc(key)}</div>${runs.map(renderRun).join('')}</section>`
-  ).join('');
-}
-
-function renderOutputTab() {
-  const d = state.detail;
-  if (!d) return;
-  document.querySelectorAll('#output-tabs .tab-btn').forEach(b => {
-    b.classList.toggle('active', b.dataset.tab === state.outputTab);
-  });
-  if (state.outputTab === 'report') {
-    elOutputPath.textContent = `文件路径：${d.report_path}`;
-    if (d.report_exists) {
-      elOutputStats.textContent = fmtStats(d.report_text, d.report_bytes, d.report_truncated);
-      elOutputContent.textContent = d.report_text;
-    } else if (d.state === 'running' || d.state === 'starting') {
-      elOutputStats.textContent = '执行中...';
-      elOutputContent.textContent = '（任务仍在运行中，codex_report.md 尚未生成。可点击上方「实时流 (stdout)」查看 Codex 正在输出的原始日志。）';
-    } else {
-      elOutputStats.textContent = '无报告文件';
-      elOutputContent.textContent = '（该任务未生成 codex_report.md，可能已取消或中途异常。可切换到上方「实时流 (stdout)」或「错误流 (stderr)」查看原始记录。）';
-    }
-  } else if (state.outputTab === 'stdout') {
-    elOutputPath.textContent = `文件路径：${d.stdout_path}`;
-    elOutputStats.textContent = fmtStats(d.stdout_text, d.stdout_bytes, d.stdout_truncated);
-    elOutputContent.textContent = d.stdout_text || '（stdout 为空）';
-  } else {
-    elOutputPath.textContent = `文件路径：${d.stderr_path}`;
-    elOutputStats.textContent = fmtStats(d.stderr_text, d.stderr_bytes, d.stderr_truncated);
-    elOutputContent.textContent = d.stderr_text || '（stderr 为空）';
-  }
-}
-
-function renderDetail() {
-  const d = state.detail;
-  if (!d) return;
-  const listMatch = state.runs.find(r => `${r.source}:${r.id}` === `${d.source}:${d.id}`);
-  const stageHtml = listMatch ? stageBadge(listMatch) : '';
-  elDetailTitle.innerHTML = `<span>${esc(d.id)}</span> ${stageHtml} ${stateBadge(d.state)} ${outputBadge(d)}`;
-  const elapsed = d.elapsed_sec ?? d.status_detail?.duration_sec;
-  const dur = elapsed != null ? `${elapsed}s` : '—';
-  renderCancel();
-  const sha = d.prompt_sha256 ? d.prompt_sha256.slice(0, 12) : '—';
-  elDetailSub.innerHTML = `
-    <span>通道: <strong>${esc(d.source_label)} / ${esc(d.channel)}</strong></span>
-    <span>模型: <strong>${esc(d.model || '—')} ${esc(d.effort || '')}</strong></span>
-    <span>耗时: <strong>${esc(dur)}</strong></span>
-    <span>创建: <strong>${esc(d.created_at || '—')}</strong></span>
-    <span>工作目录: <strong>${esc(d.cwd || '—')}</strong></span>
-    <span>指令 SHA256: <strong>${esc(sha)}</strong></span>
-  `;
-  elPromptPath.textContent = `文件路径：${d.prompt_path}`;
-  if (d.prompt_text) {
-    elPromptStats.textContent = fmtStats(d.prompt_text, d.prompt_bytes, d.prompt_truncated);
-    elPromptContent.textContent = d.prompt_text;
-  } else {
-    elPromptStats.textContent = '未找到指令文件';
-    elPromptContent.textContent = '（未找到 prompt.txt）';
-  }
-  if (d.user_prompt_exists && d.user_prompt_text) {
-    elUserBox.classList.remove('missing');
-    elUserBox.classList.toggle('collapsed', state.userPromptCollapsed);
-    elUserHint.textContent = d.user_prompt_source === 'browser_direct'
-      ? '🔒 浏览器原版直采（按下回车瞬间捕获，100% 未经 Gemini 经手）'
-      : (d.user_prompt_source === 'cli_passed' ? '（派单时由 CLI 记录）' : '');
-    elUserStats.textContent = fmtStats(d.user_prompt_text, d.user_prompt_bytes, d.user_prompt_truncated);
-    elUserContent.textContent = d.user_prompt_text;
-    elBtnToggleUser.textContent = state.userPromptCollapsed ? '展开' : '收起';
-    elBtnToggleUser.style.display = '';
-  } else {
-    elUserBox.classList.add('missing', 'collapsed');
-    elUserHint.textContent = '（该条为早期历史记录，未单独落盘用户原始口语；此后新派发的任务都会自动记录并展示在此处）';
-    elUserStats.textContent = '历史记录无单独原话';
-    elUserContent.textContent = '';
-    elBtnToggleUser.style.display = 'none';
-  }
-  renderOutputTab();
-}
-
-function renderCancel() {
-  const d = state.detail;
-  const sameSelection = d && state.selectedKey === `${d.source}:${d.id}`;
-  const retry = ['pending', 'failed'].includes(d?.status_detail?.cleanup_state);
-  elCancel.hidden = !CANCEL_TOKEN || !sameSelection || !(
-    (d.source === 'queue' && d.state === 'queued') ||
-    (d.source === 'b' && (retry || ['starting', 'running'].includes(d.state)))
-  );
-  elCancel.textContent = retry ? '重试清理' : '取消任务';
-  elCancel.disabled = state.cancelling.has(state.selectedKey);
-}
-
-elCancel.addEventListener('click', async () => {
-  const d = state.detail;
-  const key = state.selectedKey;
-  if (elCancel.hidden || elCancel.disabled || !d || key !== `${d.source}:${d.id}`) return;
-  const target = {source: d.source, id: d.id};
-  if (!window.confirm(`${elCancel.textContent} ${target.source}:${target.id}？`)) return;
-  state.cancelling.add(key);
-  renderCancel();
-  try {
-    const res = await fetch('/api/cancel', {
-      method: 'POST',
-      headers: {'Content-Type': 'application/json', 'X-WCC-Cancel-Token': CANCEL_TOKEN},
-      body: JSON.stringify(target),
-    });
-    const result = await res.json();
-    if (!res.ok) throw new Error(result.error || `HTTP ${res.status}`);
-    showToast(result.cleanup_status || result.state);
-    await loadRuns(false);
-  } catch (err) {
-    showToast(`取消请求失败: ${err.message}`);
-  } finally {
-    state.cancelling.delete(key);
-    renderCancel();
-  }
-});
-
-async function loadDetail(source, id, keepTab = false) {
-  const request = ++state.detailRequest;
-  state.selectedKey = `${source}:${id}`;
-  renderCancel();
-  renderList();
-  try {
-    const res = await fetch(`/api/run?source=${encodeURIComponent(source)}&id=${encodeURIComponent(id)}`, { cache: 'no-store' });
-    if (!res.ok) throw new Error(`HTTP ${res.status}`);
-    const detail = await res.json();
-    if (request !== state.detailRequest) return;
-    state.detail = detail;
-    if (!keepTab) {
-      state.outputTab = state.detail.report_exists ? 'report' : (state.detail.stdout_text ? 'stdout' : 'report');
-    }
-    renderDetail();
-  } catch (err) {
-    if (request === state.detailRequest) showToast(`加载详情失败: ${err.message}`);
-  }
-}
-
-async function loadRuns(autoSelectFirst = false, refreshDetail = true) {
-  try {
-    const res = await fetch(`/api/runs?limit=120&origin=${encodeURIComponent(PAGE_ORIGIN)}`, { cache: 'no-store' });
-    if (!res.ok) throw new Error(`HTTP ${res.status}`);
-    const data = await res.json();
-    state.runs = data.runs || [];
-    renderList();
-    if (autoSelectFirst && !state.selectedKey && state.runs.length > 0) {
-      await loadDetail(state.runs[0].source, state.runs[0].id);
-    } else if (refreshDetail && state.selectedKey) {
-      const [src, ...rest] = state.selectedKey.split(':');
-      await loadDetail(src, rest.join(':'), true);
-    }
-  } catch (err) {
-    elList.innerHTML = `<div class="empty-state">加载失败: ${esc(err.message)}</div>`;
-  }
-}
-
-elList.addEventListener('click', (e) => {
-  const item = e.target.closest('.run-item');
-  if (!item) return;
-  const [src, ...rest] = item.dataset.key.split(':');
-  loadDetail(src, rest.join(':'));
-});
-
-document.getElementById('source-pills').addEventListener('click', (e) => {
-  const btn = e.target.closest('.pill');
-  if (!btn) return;
-  state.filterSource = btn.dataset.src;
-  document.querySelectorAll('#source-pills .pill').forEach(p => p.classList.toggle('active', p === btn));
-  renderList();
-});
-
-elSearch.addEventListener('input', () => {
-  state.query = elSearch.value;
-  renderList();
-});
-
-document.getElementById('chain-view').addEventListener('change', (event) => {
-  state.groupChains = event.target.value === 'chain';
-  renderList();
-});
-
-document.getElementById('output-tabs').addEventListener('click', (e) => {
-  const btn = e.target.closest('.tab-btn');
-  if (!btn) return;
-  state.outputTab = btn.dataset.tab;
-  renderOutputTab();
-});
-
-document.getElementById('btn-refresh').addEventListener('click', async () => {
-  await loadRuns(false);
-  showToast('已刷新本地最新记录');
-});
-
-document.getElementById('btn-layout').addEventListener('click', (e) => {
-  state.stacked = !state.stacked;
-  elSplit.classList.toggle('stacked', state.stacked);
-  e.target.textContent = state.stacked ? '⬓ 上下对照' : '◫ 左右对照';
-});
-
-document.getElementById('btn-wrap').addEventListener('click', (e) => {
-  state.wrap = !state.wrap;
-  const mode = state.wrap ? 'pre-wrap' : 'pre';
-  elUserContent.style.whiteSpace = mode;
-  elPromptContent.style.whiteSpace = mode;
-  elOutputContent.style.whiteSpace = mode;
-  e.target.textContent = state.wrap ? '↩ 自动换行: 开' : '↩ 自动换行: 关';
-});
-
-document.getElementById('btn-expand-list').addEventListener('click', (e) => {
-  state.expandList = !state.expandList;
-  elList.classList.toggle('expanded-previews', state.expandList);
-  e.target.classList.toggle('active', state.expandList);
-  e.target.textContent = state.expandList ? '收起摘要' : '展开摘要';
-});
-
-elBtnToggleUser.addEventListener('click', () => {
-  state.userPromptCollapsed = !state.userPromptCollapsed;
-  elUserBox.classList.toggle('collapsed', state.userPromptCollapsed);
-  elBtnToggleUser.textContent = state.userPromptCollapsed ? '展开' : '收起';
-});
-
-document.getElementById('btn-copy-user-prompt').addEventListener('click', () => {
-  copyText(state.detail?.user_prompt_text || '', '原始提示词');
-});
-
-// Resizable left sidebar
-(() => {
-  const sidebar = document.querySelector('.sidebar');
-  const resizer = document.getElementById('sidebar-resizer');
-  let dragging = false;
-  resizer.addEventListener('mousedown', (e) => {
-    dragging = true;
-    resizer.classList.add('dragging');
-    document.body.style.userSelect = 'none';
-    e.preventDefault();
-  });
-  window.addEventListener('mousemove', (e) => {
-    if (!dragging) return;
-    const w = Math.max(260, Math.min(680, e.clientX));
-    sidebar.style.width = `${w}px`;
-  });
-  window.addEventListener('mouseup', () => {
-    if (!dragging) return;
-    dragging = false;
-    resizer.classList.remove('dragging');
-    document.body.style.userSelect = '';
-  });
-})();
-
-async function copyText(text, label) {
-  if (!text) return showToast(`${label}为空`);
-  try {
-    await navigator.clipboard.writeText(text);
-    showToast(`已复制${label}`);
-  } catch {
-    showToast('复制失败，请手动选中复制');
-  }
-}
-
-document.getElementById('btn-copy-prompt').addEventListener('click', () => {
-  copyText(state.detail?.prompt_text || '', '指令原文');
-});
-
-document.getElementById('btn-copy-output').addEventListener('click', () => {
-  const d = state.detail;
-  if (!d) return;
-  const text = state.outputTab === 'report' ? d.report_text : (state.outputTab === 'stdout' ? d.stdout_text : d.stderr_text);
-  copyText(text || '', '原始输出');
-});
-
-setInterval(() => {
-  if (document.getElementById('chk-auto').checked && !document.hidden) {
-    loadRuns(false);
-  }
-}, 5000);
-
-const deepLink = new URLSearchParams(location.search);
-const linkedSource = deepLink.get('source');
-const linkedRun = deepLink.get('run');
-if (linkedRun && ['a', 'b', 'queue'].includes(linkedSource)) {
-  loadDetail(linkedSource, linkedRun);
-  loadRuns(false, false);
-} else {
-  loadRuns(true);
-}
-</script>
+<script src="/static/app.js" defer></script>
 </body>
 </html>
 """
@@ -1538,6 +918,35 @@ def cancel_once(source: str, run_id: str) -> tuple[int, dict]:
         }
 
 
+@contextmanager
+def viewer_git():
+    with wt.Git(budget=10) as git:
+        if not WORKTREE_PROBE_SLOTS.acquire(timeout=max(0, git.deadline - time.monotonic())):
+            wt.fail('git_probe_timeout', 'Viewer Git probe budget exhausted', 1)
+        try:
+            yield git
+        finally:
+            WORKTREE_PROBE_SLOTS.release()
+
+
+def worktree_probe(row, git, bases):
+    observed = time.time()
+    result = {**row, 'observed_ts': observed, 'verification': 'unknown', 'dirty_files': None, 'snapshot': None}
+    if row['status'] not in ('active', 'merged'):
+        return result
+    try:
+        result['snapshot'] = wt.snapshot(row, git, bases=bases)
+        result['dirty_files'] = len(git.status(Path(row['worktree_path'])))
+        result['verification'] = 'verified'
+    except (cli.CliError, OSError, UnicodeError) as exc:
+        code = getattr(exc, 'code', '')
+        if code in ('worktree_stale', 'worktree_identity_mismatch'):
+            result['status'] = 'stale' if code == 'worktree_stale' else 'orphaned'
+            result['verification'] = result['status']
+        result['snapshot'] = None
+    return result
+
+
 class AuditViewerHandler(BaseHTTPRequestHandler):
     def log_message(self, format: str, *args) -> None:
         return  # Quiet background service
@@ -1555,7 +964,7 @@ class AuditViewerHandler(BaseHTTPRequestHandler):
             self.send_header('Location', location)
         path = urllib.parse.urlsplit(self.path).path
         if path in HTML_ROUTES:
-            self.send_header('Content-Security-Policy', "frame-ancestors 'none'")
+            self.send_header('Content-Security-Policy', CSP)
         origin = self.headers.get('Origin') or ''
         if (path in ('/api/capture', '/api/web-status')
                 and (origin in ('https://gemini.google.com', f'http://{self.canonical_host}')
@@ -1565,6 +974,15 @@ class AuditViewerHandler(BaseHTTPRequestHandler):
             self.send_header('Access-Control-Allow-Private-Network', 'true')
             self.send_header('Access-Control-Allow-Headers', 'Content-Type')
             self.send_header('Access-Control-Allow-Methods', 'GET, POST, OPTIONS')
+        extension = os.environ.get('WCC_EXTENSION_ORIGIN', '')
+        query = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
+        if (path == '/api/worktrees' and query.get('view') == ['picker'] and query.get('status') == ['active']
+                and re.fullmatch('chrome-extension://[a-p]{32}', extension) and origin == extension
+                and self.headers.get_all('Host') == [self.canonical_host]):
+            self.send_header('Access-Control-Allow-Origin', origin)
+            self.send_header('Vary', 'Origin')
+            self.send_header('Access-Control-Allow-Methods', 'GET, OPTIONS')
+            self.send_header('Access-Control-Allow-Private-Network', 'true')
         self.end_headers()
         self.wfile.write(body)
 
@@ -1573,12 +991,18 @@ class AuditViewerHandler(BaseHTTPRequestHandler):
         self._send_bytes(code, 'application/json; charset=utf-8', raw)
 
     def do_OPTIONS(self) -> None:
+        if urllib.parse.urlsplit(self.path).path in HOST_PROTECTED and not self.valid_host():
+            self._send_json(403, {'error': 'invalid_host'})
+            return
         self._send_bytes(204, 'text/plain; charset=utf-8', b'')
 
     def do_POST(self) -> None:
         parsed = urllib.parse.urlparse(self.path)
         if parsed.path == '/api/cancel':
             self.post_cancel()
+            return
+        if parsed.path in ('/api/worktree-merge', '/api/worktree-remove'):
+            self.post_worktree(parsed.path.removeprefix('/api/worktree-'))
             return
         if parsed.path != '/api/capture':
             self._send_json(404, {'error': 'not_found'})
@@ -1615,19 +1039,28 @@ class AuditViewerHandler(BaseHTTPRequestHandler):
             return None
         return payload
 
-    def post_cancel(self) -> None:
+    def valid_host(self):
+        return self.headers.get_all('Host') == [self.canonical_host]
+
+    def viewer_auth(self, *, post=False):
         expected_origin = f'http://{self.canonical_host}'
         tokens = self.headers.get_all('X-WCC-Cancel-Token') or []
-        if (self.headers.get_all('Host') != [self.canonical_host]
-                or self.headers.get_all('Origin') != [expected_origin]
-                or len(tokens) != 1
-                or not hmac.compare_digest(tokens[0].encode('utf-8'), CANCEL_CSRF_TOKEN.encode('ascii'))):
+        origins = self.headers.get_all('Origin') or []
+        return (self.valid_host() and (origins == [expected_origin] or (not post and not origins))
+                and len(tokens) == 1
+                and hmac.compare_digest(tokens[0].encode('utf-8'), CANCEL_CSRF_TOKEN.encode('ascii')))
+
+    def authenticated_post_body(self):
+        if not self.viewer_auth(post=True):
             self._send_json(403, {'error': 'cancel_forbidden'})
-            return
+            return None
         if self.headers.get_content_type() != 'application/json':
             self._send_json(415, {'error': 'expected_json'})
-            return
-        payload = self.read_json_body(MAX_CANCEL_BYTES)
+            return None
+        return self.read_json_body(MAX_CANCEL_BYTES)
+
+    def post_cancel(self) -> None:
+        payload = self.authenticated_post_body()
         if payload is None:
             return
         source, run_id = payload.get('source'), payload.get('id')
@@ -1641,10 +1074,146 @@ class AuditViewerHandler(BaseHTTPRequestHandler):
         code, result = cancel_once(source, run_id)
         self._send_json(code, result)
 
+    def post_worktree(self, kind):
+        payload = self.authenticated_post_body()
+        if payload is None:
+            return
+        if set(payload) != set(wt.SNAPSHOT):
+            self._send_json(400, {'error': 'invalid_snapshot'})
+            return
+        result = Future()
+
+        def run():
+            try:
+                terminal = wt.lifecycle(kind, payload, on_registered=lambda receipt: result.set_result((202, receipt)))
+                if not result.done():
+                    result.set_result((terminal.get('error', {}).get('http_status', 200), terminal))
+            except cli.CliError as exc:
+                if not result.done():
+                    code = exc.details.get('http_status', 409 if exc.code == 'worktree_busy' else 400)
+                    result.set_result((code, {'error': {'code': exc.code, 'message': exc.message}}))
+            except Exception:
+                if not result.done():
+                    result.set_result((500, {'error': 'worktree_operation_unavailable'}))
+
+        threading.Thread(target=run, name='worktree-' + kind, daemon=True).start()
+        try:
+            code, receipt = result.result(timeout=16)
+        except TimeoutError:
+            code, receipt = 503, {'error': 'worktree_registration_timeout'}
+        self._send_json(code, receipt)
+
+    def get_worktree(self, path, qs):
+        def value(name, default=None):
+            values = qs.get(name, [default])
+            if len(values) != 1:
+                wt.fail('invalid_query', f'Expected one {name} value')
+            return values[0]
+
+        try:
+            picker = (path == '/api/worktrees' and value('view') == 'picker' and value('status') == 'active')
+            if not picker and not self.viewer_auth():
+                self._send_json(403, {'error': 'worktree_forbidden'})
+                return
+            if path == '/api/worktree-ops':
+                ident = value('operation_id', '')
+                if not re.fullmatch(r'[A-Za-z0-9_-]{1,128}', ident):
+                    wt.fail('invalid_query', 'Operation ID is required')
+                if cli.STATE_DB.is_file():
+                    with closing(cli.open_state(read_only=True)) as db:
+                        op = wt.operation(db, ident) if wt.initialized(db) else None
+                        if op:
+                            self._send_json(200, {'operation_id': ident, 'phase': op['phase'],
+                                                  'result': json.loads(op['result_json'] or 'null')})
+                            return
+                self._send_json(404, {'error': 'operation_not_found'})
+                return
+            ident = value('id')
+            if ident is not None and not wt.WT_ID.fullmatch(ident):
+                wt.fail('invalid_worktree_id', 'Invalid worktree ID')
+            if path == '/api/worktree-diff':
+                if not ident:
+                    wt.fail('invalid_query', 'Worktree ID is required')
+                self.worktree_diff(ident)
+                return
+            if not picker and value('view', 'full') != 'full' and value('status') != 'all':
+                wt.fail('invalid_query', 'Unknown worktree view')
+            limit, offset = int(value('limit', '50')), int(value('offset', '0'))
+            if not 1 <= limit <= 200 or not 0 <= offset <= 1000000 or 'req' in qs:
+                wt.fail('invalid_query', 'Invalid page or unsupported lookup')
+            status = 'active' if picker else value('status', 'all')
+            if status not in ('active', 'merged', 'removed', 'stale', 'orphaned', 'all'):
+                wt.fail('invalid_query', 'Invalid worktree status')
+            data = {'initialized': False, 'items': []}
+            if cli.STATE_DB.is_file():
+                with closing(cli.open_state(read_only=True)) as db:
+                    data = wt.list_rows(db, status=status, limit=limit, offset=offset,
+                                        worktree_id=ident)
+            if picker:
+                fields = ('worktree_id', 'slug', 'status', 'branch_ref')
+                data['items'] = [{key: row[key] for key in fields} for row in data['items']]
+            else:
+                try:
+                    with viewer_git() as git:
+                        bases = {}
+                        data['items'] = [worktree_probe(row, git, bases) for row in data['items']]
+                except cli.CliError as exc:
+                    if exc.code != 'git_probe_timeout':
+                        raise
+                    data['items'] = [{**row, 'observed_ts': time.time(), 'verification': 'unknown',
+                                      'dirty_files': None, 'snapshot': None} for row in data['items']]
+            self._send_json(200, data)
+        except cli.CliError as exc:
+            code = (404 if exc.code == 'worktree_not_found' else 504 if exc.code == 'git_probe_timeout'
+                    else exc.details.get('http_status', 400 if exc.exit_code == 2 else 503))
+            self._send_json(code, {'error': {'code': exc.code, 'message': exc.message}})
+        except ValueError:
+            self._send_json(400, {'error': 'invalid_query'})
+        except (OSError, sqlite3.Error):
+            self._send_json(503, {'error': 'worktree_state_unavailable'})
+
+    def worktree_diff(self, ident):
+        if not cli.STATE_DB.is_file():
+            wt.fail('worktree_not_found', 'Unknown worktree ID')
+        with viewer_git() as git, closing(cli.open_state(read_only=True)) as db:
+            if not wt.initialized(db):
+                wt.fail('worktree_not_found', 'Unknown worktree ID')
+            row = wt.lookup(db, ident)
+            if row['status'] not in ('active', 'merged'):
+                wt.fail('worktree_not_active', 'Worktree is unavailable')
+            frozen = wt.snapshot(row, git)
+            path = Path(row['worktree_path'])
+            base, head = frozen['expected_base_oid'], frozen['expected_source_oid']
+            count = len(wt.tracked_status(git, path))
+            raw, _, truncated = git.run(path, 'diff', '--no-ext-diff', '--no-textconv', '--no-color',
+                                        '--no-renames', base, head, '--', limit=128 * 1024, truncate=True)
+            diff, binary = [], []
+            decoded = raw.decode('utf-8', 'replace').encode('utf-8')[:128 * 1024].decode('utf-8', 'ignore')
+            for line in decoded.splitlines(keepends=True):
+                if line.startswith('Binary files ') and line.rstrip().endswith(' differ'):
+                    binary.append(line.strip())
+                else:
+                    diff.append(line)
+        self._send_json(200, {'base_oid': base, 'head_oid': head, 'diff': ''.join(diff), 'binary_files': binary,
+                              'truncated': truncated, 'uncommitted_file_count': count})
+
     def do_GET(self) -> None:
         parsed = urllib.parse.urlparse(self.path)
         path = parsed.path
         qs = urllib.parse.parse_qs(parsed.query)
+        if path in HOST_PROTECTED and not self.valid_host():
+            self._send_json(403, {'error': 'invalid_host'})
+            return
+        if path in STATIC:
+            if not self.valid_host():
+                self._send_json(403, {'error': 'invalid_host'})
+                return
+            content_type, filename = STATIC[path]
+            self._send_bytes(200, content_type, (COMMANDER_ROOT / 'static' / filename).read_bytes())
+            return
+        if path in ('/api/worktrees', '/api/worktree-diff', '/api/worktree-ops'):
+            self.get_worktree(path, urllib.parse.parse_qs(parsed.query, keep_blank_values=True))
+            return
 
         if path in HTML_ROUTES:
             host = self.headers.get_all('Host')

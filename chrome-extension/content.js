@@ -9,6 +9,184 @@
   const LEADING_MCP_LINE_RE = /^[ \t]*@Desktop Commander Remote Mcp[ \t]+@DevSpace[ \t]*(?:\r?\n|$)/i;
   const LEADING_DIRECTIVE_LINE_RE = /^[ \t]*\[CODEX_ROUTE_DIRECTIVE\b[^\]]*\][ \t]*(?:\r?\n|$)/i;
   const SEND_LABEL_RE = /^(发送|发送消息|Send|Send message)$/i;
+  const WORKTREE_ID = /^wt_[a-f0-9]{32}$/;
+  const draftNonce = crypto.randomUUID();
+  let navSeq = 0;
+  let bindingSeq = 0;
+  let pickerSeq = 0;
+  let activeKey = null;
+  let binding = {value: null, version: null};
+  let draftWorktree = 'original';
+  let pendingNewWorktree = false;
+  let options = new Map();
+  let nextOffset = null;
+  let pickerStatus = '';
+  let invalidSelection = false;
+
+  function conversationKey(path) {
+    const app = /^\/app\/([\w-]+)\/?$/.exec(path);
+    if (app) return 'conv:app:' + app[1];
+    const gem = /^\/gem\/([\w-]+)\/([\w-]+)\/?$/.exec(path);
+    if (gem) return 'conv:gem:' + gem[1] + ':' + gem[2];
+    return 'draft:' + draftNonce;
+  }
+
+  const currentKey = () => conversationKey(location.pathname);
+
+  function sameConversation(origin) {
+    return currentKey() === origin.key && navSeq === origin.seq && draftNonce === origin.draftNonce;
+  }
+
+  function canRollback(origin, editor, injectedText) {
+    return sameConversation(origin) && readEditorRaw(editor) === injectedText;
+  }
+
+  function message(type, fields = {}) {
+    return new Promise(resolve => {
+      try {
+        chrome.runtime.sendMessage({type, ...fields}, result => {
+          resolve(chrome.runtime.lastError ? {ok: false} : (result || {ok: false}));
+        });
+      } catch {
+        resolve({ok: false});
+      }
+    });
+  }
+
+  function selection() {
+    if (activeKey?.startsWith('draft:')) return draftWorktree;
+    return pendingNewWorktree ? 'new' : binding.value;
+  }
+
+  function renderWorktrees() {
+    if (!ui.worktree) return;
+    const selected = selection();
+    const controls = [
+      new Option('请选择工作区', ''),
+      new Option('原目录', 'original'),
+      new Option('新建隔离工作区', 'new'),
+    ];
+    for (const [id, row] of options) {
+      if (row.status === 'active') controls.push(new Option(row.slug || row.branch_ref || id, id));
+    }
+    if (WORKTREE_ID.test(selected) && !controls.some(opt => opt.value === selected)) {
+      const unavailable = new Option(selected + (invalidSelection ? '（已失效）' : '（等待验证）'), selected);
+      unavailable.disabled = true;
+      controls.push(unavailable);
+    }
+    ui.worktree.replaceChildren(...controls);
+    ui.worktree.value = selected || '';
+    ui.worktreeHint.textContent = !selected
+      ? '绑定未恢复 · 请显式选择原目录或工作区'
+      : (selected === 'new' ? '单次新建：发送后自动重置，创建完成点刷新再选用' : pickerStatus);
+    ui.worktreeMore.hidden = nextOffset === null;
+    ui.worktreeSlug.hidden = selected !== 'new';
+  }
+
+  async function refreshPicker(offset = 0) {
+    const request = ++pickerSeq;
+    const key = activeKey;
+    const target = selection();
+    const valid = () => request === pickerSeq && key === currentKey() && target === selection();
+    const response = await message('WCC_WORKTREE_PICKER', {offset});
+    if (!valid()) return;
+    if (offset === 0) options = new Map();
+    nextOffset = response.next_offset ?? null;
+    for (const row of response.items || []) {
+      if (WORKTREE_ID.test(row.worktree_id)) options.set(row.worktree_id, row);
+    }
+    pickerStatus = response.ok ? (options.size ? '' : '暂无可复用工作区')
+      : ({unsupported: 'Viewer 尚未提供工作区接口', offline: 'Viewer 离线'}[response.reason] || '工作区列表暂不可用');
+    invalidSelection = false;
+    if (WORKTREE_ID.test(target) && !options.has(target)) {
+      const current = await message('WCC_WORKTREE_PICKER', {id: target});
+      if (!valid()) return;
+      const row = current.items?.find(item => item.worktree_id === target);
+      if (row?.status === 'active') options.set(target, row);
+      else if (current.ok) {
+        invalidSelection = true;
+        pickerStatus = '所选工作区已失效 · 请重新选择';
+      }
+    }
+    renderWorktrees();
+  }
+
+  async function restoreBinding() {
+    const key = activeKey;
+    const request = ++bindingSeq;
+    if (!key.startsWith('draft:')) {
+      const data = await message('WCC_WORKTREE_GET', {key});
+      if (request !== bindingSeq || key !== currentKey()) return;
+      binding = data.ok ? data : {value: null, version: null};
+    }
+    renderWorktrees();
+    void refreshPicker();
+  }
+
+  function syncNavigation() {
+    const key = currentKey();
+    if (activeKey === key) return false;
+    const changed = activeKey !== null;
+    activeKey = key;
+    navSeq++;
+    pickerSeq++;
+    binding = {value: null, version: null};
+    options = new Map();
+    invalidSelection = false;
+    nextOffset = null;
+    if (changed) {
+      draftWorktree = 'original';
+      pendingNewWorktree = false;
+      if (ui.worktreeSlug) ui.worktreeSlug.value = '';
+      if (state.armed) {
+        state.armed = false;
+        state.armedHref = null;
+        renderState();
+        setFooter('已切换对话，请确认工作区后再激活 Codex');
+      }
+    }
+    renderWorktrees();
+    void restoreBinding();
+    return changed;
+  }
+
+  async function chooseWorktree(value) {
+    syncNavigation();
+    const key = activeKey;
+    const sequence = navSeq;
+    if (!value) return;
+    if (key.startsWith('draft:')) {
+      draftWorktree = value;
+      renderWorktrees();
+      void refreshPicker();
+      return;
+    }
+    if (value === 'new') {
+      pendingNewWorktree = true;
+      renderWorktrees();
+      return;
+    }
+    pendingNewWorktree = false;
+    let version = binding.version;
+    binding = {value: null, version};
+    const attempt = ++bindingSeq;
+    renderWorktrees();
+    if (!version) {
+      const current = await message('WCC_WORKTREE_GET', {key});
+      if (current.ok) version = current.version;
+    }
+    if (key !== currentKey() || sequence !== navSeq || attempt !== bindingSeq) return;
+    const saved = version && await message('WCC_WORKTREE_SET', {key, value, version});
+    if (key !== currentKey() || sequence !== navSeq) return;
+    if (saved?.ok) binding = saved;
+    else {
+      const latest = await message('WCC_WORKTREE_GET', {key});
+      if (key !== currentKey() || sequence !== navSeq) return;
+      binding = {value: null, version: latest.version || null};
+    }
+    renderWorktrees();
+    void refreshPicker();
+  }
 
   const MODELS = [
     { id: 'gpt-6.2-sol', quick: true, maxUltra: true },
@@ -58,16 +236,17 @@
     return (CHANNELS.find((c) => c.id === channelId) || CHANNELS[0]).label;
   }
 
-  function generateRequestId() {
+  function generateRequestId(worktree = null) {
     const ts = Date.now().toString(36);
     const rand = Math.random().toString(36).slice(2, 6);
-    return `wcc_${ts}_${rand}`;
+    return `wcc_${worktree ? 'wt_' : ''}${ts}_${rand || '0'}`;
   }
 
-  function buildDirective(reqId) {
+  function buildDirective(reqId, worktree = null) {
     const gatePart = state.strictGate ? ' gate=strict' : '';
-    const id = reqId || generateRequestId();
-    return `[CODEX_ROUTE_DIRECTIVE model=${state.model} effort=${state.effort} channel=${state.channel} deadline=${state.deadline}${gatePart} req=${id}]`;
+    const id = reqId || generateRequestId(worktree);
+    if (id.startsWith('wcc_wt_') !== Boolean(worktree)) throw new Error('Unpaired worktree selector');
+    return `[CODEX_ROUTE_DIRECTIVE model=${state.model} effort=${state.effort} channel=${state.channel} deadline=${state.deadline}${gatePart} req=${id}${worktree ? ' wt=' + worktree : ''}]`;
   }
 
   function captureRawUserPrompt(reqId, cleanBody) {
@@ -108,7 +287,7 @@
     return s;
   }
 
-  function buildPayload(rawText, useCodex, reqId) {
+  function buildPayload(rawText, useCodex, reqId, worktree) {
     const body = stripLeadingHeaders(rawText).trim();
     const parts = [];
     const needMcp = useCodex || state.geminiAttachMcp;
@@ -116,7 +295,7 @@
       parts.push(MCP_PLUGINS);
     }
     if (useCodex) {
-      parts.push(buildDirective(reqId));
+      parts.push(buildDirective(reqId, worktree));
     }
     parts.push(body);
     return parts.join('\n');
@@ -288,7 +467,7 @@
     return null;
   }
 
-  function clickSendWithRetry(editor, originHref, onDone) {
+  function clickSendWithRetry(editor, isCurrent, onDone) {
     let attempts = 0;
     let timerId = null;
     let finished = false;
@@ -305,7 +484,7 @@
 
     const tick = () => {
       if (finished) return;
-      if (location.href !== originHref || !document.contains(editor)) {
+      if (!isCurrent() || !document.contains(editor)) {
         finish(false, 'conversation_changed');
         return;
       }
@@ -386,7 +565,9 @@
       }
       return;
     }
-    if (state.armed && state.armedHref && location.href !== state.armedHref) {
+    const wasArmed = state.armed;
+    const navigated = syncNavigation();
+    if (wasArmed && (navigated || (state.armedHref && location.pathname !== state.armedHref))) {
       state.armed = false;
       state.armedHref = null;
       renderState();
@@ -406,15 +587,30 @@
     const hasStaleLeadingHeader = stripLeadingHeaders(originalTrim) !== originalTrim;
     if (!useCodex && !state.geminiAttachMcp && !hasStaleLeadingHeader) return;
 
-    const reqId = useCodex ? generateRequestId() : null;
-    const payload = buildPayload(originalRaw, useCodex, reqId);
+    const selected = selection();
+    const isolated = selected && selected !== 'original' ? selected : null;
+    const slug = ui.worktreeSlug?.value.trim() || '';
+    const reason = !selected ? '绑定未恢复 · 请显式选择原目录或工作区'
+      : (invalidSelection ? '所选工作区已失效 · 请重新选择'
+        : (isolated && ['manual_mcp', 'wsl'].includes(state.channel) ? '隔离工作区需要 Windows CLI 通道'
+          : (isolated === 'new' && slug && !/^[A-Za-z0-9_-]{1,32}$/.test(slug) ? '工作区名称格式无效' : '')));
+    if (useCodex && reason) {
+      event.preventDefault();
+      event.stopPropagation();
+      event.stopImmediatePropagation();
+      setFooter(reason);
+      return;
+    }
+    const target = isolated === 'new' && slug ? 'new:' + slug : isolated;
+    const reqId = useCodex ? generateRequestId(target) : null;
+    const payload = buildPayload(originalRaw, useCodex, reqId, target);
     if (!useCodex && normText(payload) === normText(originalRaw)) return;
 
     event.preventDefault();
     event.stopPropagation();
     event.stopImmediatePropagation();
 
-    const originHref = location.href;
+    const origin = {key: currentKey(), seq: navSeq, draftNonce};
     const cleanBodyRaw = stripLeadingHeaders(originalRaw);
     state.injecting = true;
     if (!writeEditorText(editor, payload)) {
@@ -423,13 +619,22 @@
       return;
     }
 
-    clickSendWithRetry(editor, originHref, (ok, reason) => {
+    const injectedText = readEditorRaw(editor);
+    clickSendWithRetry(editor, () => sameConversation(origin) && (!useCodex || selection() === selected)
+      && readEditorRaw(editor) === injectedText, (ok, reason) => {
       state.injecting = false;
       if (ok) {
         if (useCodex) {
           captureRawUserPrompt(reqId, cleanBodyRaw.trim());
           state.armed = false;
           state.armedHref = null;
+          if (selected === 'new') {
+            pendingNewWorktree = false;
+            if (activeKey?.startsWith('draft:')) draftWorktree = 'original';
+            if (ui.worktreeSlug) ui.worktreeSlug.value = '';
+            renderWorktrees();
+            void refreshPicker();
+          }
           renderState();
           setFooter(`已注入胶囊并提交发送（${state.model} · ${state.effort} · ${channelLabel(state.channel)}，待 Gemini 确认派单），主输入框已恢复 Gemini 模式`);
         } else {
@@ -438,10 +643,9 @@
             : '已清理残留路由头并按纯聊天提交给 Gemini');
         }
       } else {
-        // Always roll back injected headers on failure, cancellation, or conversation switch
-        forceRestoreEditor(editor, cleanBodyRaw);
+        if (canRollback(origin, editor, injectedText)) forceRestoreEditor(editor, originalRaw);
         setFooter(reason === 'conversation_changed'
-          ? '检测到切换对话，已中止发送并清理胶囊'
+          ? '对话、工作区或草稿已变化，已中止提交'
           : (reason === 'disarmed'
             ? '已取消激活，中止发送并清理胶囊'
             : '发送未触发，已回滚清理胶囊并保留原草稿'));
@@ -533,6 +737,17 @@
             <input type="checkbox" id="wcc-strict-gate" checked />
             <span>启用程序化门禁审稿（Gate 试点）</span>
           </label>
+        </div>
+
+        <div class="wcc-card">
+          <label class="wcc-label" for="wcc-worktree-select">隔离工作区</label>
+          <select class="wcc-select wcc-worktree-select" id="wcc-worktree-select"></select>
+          <input class="wcc-select" id="wcc-worktree-slug" aria-label="工作区名称" placeholder="名称（可选）" maxlength="32" hidden />
+          <div class="wcc-pill-row">
+            <button type="button" class="wcc-pill" id="wcc-worktree-refresh">刷新</button>
+            <button type="button" class="wcc-pill" id="wcc-worktree-more" hidden>更多</button>
+          </div>
+          <p class="wcc-hint" id="wcc-worktree-hint" aria-live="polite"></p>
         </div>
 
         <div class="wcc-card">
@@ -681,7 +896,7 @@
     const armBtn = root.querySelector('#wcc-arm-btn');
     armBtn.addEventListener('click', () => {
       state.armed = !state.armed;
-      state.armedHref = state.armed ? location.href : null;
+      state.armedHref = state.armed ? location.pathname : null;
       if (!state.armed && typeof state.pendingCancel === 'function') {
         state.pendingCancel('disarmed');
       }
@@ -711,11 +926,35 @@
       deadlineBtns,
       armBtn,
       footer: root.querySelector('#wcc-footer'),
+      worktree: root.querySelector('#wcc-worktree-select'),
+      worktreeSlug: root.querySelector('#wcc-worktree-slug'),
+      worktreeHint: root.querySelector('#wcc-worktree-hint'),
+      worktreeMore: root.querySelector('#wcc-worktree-more'),
     };
 
+    ui.worktree.addEventListener('change', () => void chooseWorktree(ui.worktree.value));
+    root.querySelector('#wcc-worktree-refresh').addEventListener('click', () => void restoreBinding());
+    ui.worktreeMore.addEventListener('click', () => void refreshPicker(nextOffset));
     renderState();
+    syncNavigation();
   }
 
+  chrome.runtime.onMessage.addListener((update, sender) => {
+    if (sender.id === chrome.runtime.id && update?.type === 'WCC_WORKTREE_NAV') syncNavigation();
+  });
+  chrome.storage.onChanged.addListener((changes, area) => {
+    const update = changes.wccConvWorktrees;
+    if (area !== 'local' || !activeKey?.startsWith('conv:') || !update) return;
+    const oldEntry = update.oldValue?.entries?.[activeKey];
+    const newEntry = update.newValue?.entries?.[activeKey];
+    if (oldEntry?.version !== newEntry?.version) {
+      binding = {value: null, version: null};
+      renderWorktrees();
+      void restoreBinding();
+    }
+  });
+  document.addEventListener('visibilitychange', syncNavigation);
+  window.addEventListener('focus', syncNavigation);
   loadPrefs(() => {
     mountUI();
     bindMainInputInterceptors();

@@ -1,0 +1,14 @@
+{
+  "name": "codex-commander",
+  "displayName": "Codex 指挥台",
+  "version": "1.0.0",
+  "description": "在 Antigravity 侧边栏提供可视化的 Codex 路由开关、模型与推理强度选择面板，支持一键发给 Codex 或挂载到原输入框。",
+  "logo": "assets/logo.svg",
+  "author": {
+    "name": "Antigravity"
+  },
+  "suggestedPrompts": [
+    "打开 Codex 指挥台侧边栏面板",
+    "用 Codex 帮我检查并运行测试"
+  ]
+}

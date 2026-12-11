@@ -89,8 +89,90 @@ chrome.notifications.onClicked.addListener(id => {
 });
 void ensureStatusAlarm();
 
-chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
+const CONVERSATIONS = 'wccConvWorktrees';
+const epoch = crypto.randomUUID();
+const conversationKey = /^conv:(?:app:[\w-]+|gem:[\w-]+:[\w-]+)$/;
+const worktreeId = /^wt_[a-f0-9]{32}$/;
+let bindings = Promise.resolve();
+
+function geminiUrl(url) {
+  try {
+    return new URL(url).origin === 'https://gemini.google.com';
+  } catch {
+    return false;
+  }
+}
+
+function validSender(sender) {
+  return sender.id === chrome.runtime.id && sender.frameId === 0 && geminiUrl(sender.url)
+    && (!sender.tab?.url || geminiUrl(sender.tab.url));
+}
+
+function bindingRequest(message) {
+  const task = bindings.then(async () => {
+    const {key, value, version} = message;
+    if (typeof key !== 'string' || key.length > 256 || !conversationKey.test(key)) return {ok: false};
+    const state = (await chrome.storage.local.get(CONVERSATIONS))[CONVERSATIONS]
+      || {clock: 0, access: 0, entries: {}};
+    let entry = state.entries[key];
+    const token = () => epoch + ':' + (entry ? entry.version : 'missing:' + state.clock);
+    if (message.type === 'WCC_WORKTREE_SET') {
+      if (value !== 'original' && !worktreeId.test(value)) return {ok: false};
+      if (version !== token()) return {ok: false, conflict: true};
+      entry = {value, version: ++state.clock, access: ++state.access};
+      state.entries[key] = entry;
+      const keys = Object.keys(state.entries);
+      if (keys.length > 200) {
+        keys.sort((a, b) => state.entries[a].access - state.entries[b].access);
+        for (const evicted of keys.slice(0, keys.length - 200)) delete state.entries[evicted];
+      }
+    } else if (entry) {
+      entry.access = ++state.access;
+    }
+    await chrome.storage.local.set({[CONVERSATIONS]: state});
+    return {ok: true, value: entry?.value ?? null, version: token()};
+  });
+  bindings = task.catch(() => {});
+  return task;
+}
+
+async function pickerRequest({id, offset = 0}) {
+  if ((id !== undefined && !worktreeId.test(id)) || !Number.isInteger(offset) || offset < 0 || offset > 1000000) {
+    return {ok: false, reason: 'invalid'};
+  }
+  const query = new URLSearchParams({view: 'picker', status: 'active', limit: '50', offset: String(offset)});
+  if (id) query.set('id', id);
+  try {
+    const response = await fetch(VIEWER + '/api/worktrees?' + query, {cache: 'no-store', signal: AbortSignal.timeout(5000)});
+    if (!response.ok) return {ok: false, reason: response.status === 404 ? 'unsupported' : 'unavailable'};
+    const data = await response.json();
+    return {ok: true, items: data.items, next_offset: data.next_offset};
+  } catch {
+    return {ok: false, reason: 'offline'};
+  }
+}
+
+chrome.webNavigation.onHistoryStateUpdated.addListener(({frameId, tabId, url}) => {
+  if (frameId === 0 && geminiUrl(url)) {
+    chrome.tabs.sendMessage(tabId, {type: 'WCC_WORKTREE_NAV'}, {frameId: 0}).catch(() => {});
+  }
+}, {url: [{schemes: ['https'], hostEquals: 'gemini.google.com'}]});
+
+chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
+  if (['WCC_WORKTREE_GET', 'WCC_WORKTREE_SET', 'WCC_WORKTREE_PICKER'].includes(msg?.type)) {
+    if (!validSender(sender)) {
+      sendResponse({ok: false, reason: 'forbidden'});
+      return false;
+    }
+    const result = msg.type === 'WCC_WORKTREE_PICKER' ? pickerRequest(msg) : bindingRequest(msg);
+    result.then(sendResponse, () => sendResponse({ok: false, reason: 'storage_unavailable'}));
+    return true;
+  }
   if (!msg || msg.type !== 'WCC_CAPTURE_PROMPT' || !msg.payload) {
+    return false;
+  }
+  if (!validSender(sender)) {
+    sendResponse({ok: false, reason: 'forbidden'});
     return false;
   }
   fetch(`${VIEWER}/api/capture`, {

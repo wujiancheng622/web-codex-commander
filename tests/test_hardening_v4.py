@@ -291,7 +291,8 @@ class HardeningV4(unittest.TestCase):
     def prepare_pipeline_cli(self):
         tool_root = self.work / 'tools'
         tool_root.mkdir()
-        for file in ('commander_cli.py', 'gate_eval.py', 'pipeline_runner.py', 'waivers.json'):
+        for file in ('commander_cli.py', 'gate_eval.py', 'pipeline_runner.py', 'worktree_state.py', 'windows_job.py',
+                     'waivers.json'):
             shutil.copyfile(ROOT / file, tool_root / file)
         return tool_root / 'pipeline_runner.py'
 

@@ -3,6 +3,11 @@ __pycache__/
 *.py[cod]
 runs/
 tmp/
+prompts/
+data_lake_*.txt
+prompt_*.txt
+antigravity-plugin/**/data/
+node_modules/
 *.sqlite3
 *.sqlite3-shm
 *.sqlite3-wal

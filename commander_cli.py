@@ -27,6 +27,7 @@ import shutil
 import sqlite3
 import subprocess
 import sys
+import tempfile
 import time
 import uuid
 
@@ -157,7 +158,9 @@ def open_state(*, read_only: bool = False) -> sqlite3.Connection:
         conn.execute('PRAGMA foreign_keys=ON')
         if not read_only:
             enable_wal(conn)
-            conn.executescript(STATE_SCHEMA)
+            import worktree_state
+            if not worktree_state.initialized(conn):
+                conn.executescript('BEGIN IMMEDIATE;\n' + STATE_SCHEMA + worktree_state.SCHEMA + '\nCOMMIT;')
     except BaseException:
         conn.close()
         raise
@@ -166,9 +169,18 @@ def open_state(*, read_only: bool = False) -> sqlite3.Connection:
 
 @contextmanager
 def state_transaction():
-    with closing(open_state()) as conn, conn:
-        conn.execute('BEGIN IMMEDIATE')
-        yield conn
+    with closing(open_state()) as conn:
+        try:
+            with conn:
+                conn.execute('BEGIN IMMEDIATE')
+                yield conn
+        except CliError as exc:
+            if observation := getattr(exc, 'identity_observation', None):
+                import worktree_state as wt
+                with conn:
+                    conn.execute('BEGIN IMMEDIATE')
+                    wt.note_identity(conn, *observation)
+            raise
 
 
 def workspace_key(cwd: str, channel: str = 'win') -> str:
@@ -252,7 +264,7 @@ def save_run_status(conn, run_dir: Path, status: dict, *, finalizing_worker: boo
              now, run_dir.name),
         )
         if (status['state'] in TERMINAL_STATES and status['cleanup_state'] in ('verified', 'not_needed')
-                and process_exit_verified(status, 'child')
+                and (status.get('job_active_processes') == 0 or process_exit_verified(status, 'child'))
                 and (finalizing_worker or process_exit_verified(status, 'worker'))):
             conn.execute('DELETE FROM workspace_locks WHERE owner_run_id=?', (run_dir.name,))
     export_status(run_dir, status)
@@ -536,11 +548,19 @@ def resolve_run_dir(run_id: str | None, run_dir: str | None) -> Path:
 
 
 def cmd_exec_launch(args: argparse.Namespace) -> None:
+    import worktree_state as wt
+    if getattr(args, 'strict_push_sandbox', False):
+        raise CliError('strict_push_sandbox_unavailable', 'OS-level push sandboxing is unavailable in v4.6')
     if args.deadline <= 0:
         raise CliError('invalid_deadline', '--deadline must be a positive integer')
     if args.permission_profile == 'protected_ro':
         raise CliError('isolation_required', 'protected_ro requires the Channel A sandbox. A Git worktree does not provide OS isolation.')
     request_id = (args.request_id or '').strip() or None
+    explicit_worktree = getattr(args, 'worktree_id', None)
+    worktree = None
+    if explicit_worktree is not None or (request_id and request_id.startswith('wcc_wt_')):
+        with state_transaction() as conn:
+            worktree = wt.route_for_launch(conn, args, request_id)
     queue_on_lock = getattr(args, 'queue_on_lock', False)
     if queue_on_lock and not request_id:
         raise CliError('invalid_arguments', '--queue-on-lock requires an explicit --request-id')
@@ -548,18 +568,19 @@ def cmd_exec_launch(args: argparse.Namespace) -> None:
     user_prompt_bytes: bytes | None = None
     if getattr(args, 'user_prompt', None) is not None or getattr(args, 'user_prompt_file', None) is not None:
         user_prompt_bytes = read_text_arg(args.user_prompt, args.user_prompt_file, 'user-prompt').encode('utf-8')
-    cwd = args.cwd or (DEFAULT_PROJECT_ROOT if args.channel == 'win' else '/home/wjc')
-    if any(not value.strip() or '\0' in value for value in (cwd, args.model, args.effort, args.caller_scope)):
+    cwd = worktree['worktree_path'] if worktree else (args.cwd or (DEFAULT_PROJECT_ROOT if args.channel == 'win' else '/home/wjc'))
+    scope_arg = 'local_cli' if args.caller_scope is None else args.caller_scope
+    if any(not value.strip() or '\0' in value for value in (cwd, args.model, args.effort, scope_arg)):
         raise CliError('invalid_arguments', 'cwd, model, effort and caller scope must be non-empty and contain no NUL')
     if args.channel == 'win':
-        cwd = os.path.abspath(cwd)
-        if not Path(cwd).is_dir():
+        hash_cwd = os.path.normcase(os.path.abspath(cwd))
+        cwd = str(wt.native_path(cwd)) if re.fullmatch(r'/mnt/[A-Za-z](?:/.*)?', cwd) else os.path.abspath(cwd)
+        if not explicit_worktree and not Path(cwd).is_dir():
             raise CliError('invalid_cwd', f'Windows working directory does not exist: {cwd}')
-        hash_cwd = os.path.normcase(cwd)
     else:
         cwd = hash_cwd = posixpath.normpath(to_wsl_path(cwd))
-    key = workspace_key(cwd, args.channel)
-    scope = args.caller_scope.strip()
+    key = wt.enclosing_checkout(cwd, args.channel)
+    scope = scope_arg.strip()
     chain_id = getattr(args, 'chain_id', None)
     if chain_id is not None and (not chain_id.strip() or '\0' in chain_id):
         raise CliError('invalid_arguments', '--chain-id must be non-empty and contain no NUL')
@@ -571,11 +592,15 @@ def cmd_exec_launch(args: argparse.Namespace) -> None:
     }
     if chain_id is not None:
         payload['chain_id'] = chain_id.strip()
+    if worktree:
+        payload.update(worktree_id=worktree['worktree_id'], creation_generation=worktree['creation_generation'],
+                       worktree_path=worktree['worktree_path'])
     payload_hash = canonical_hash(payload)
     launch = {**payload, 'cwd': cwd, 'request_id': request_id}
     slug = re.sub(r'[^0-9A-Za-z_\-\u4e00-\u9fff]+', '_', args.run_name.strip()).strip('_')[:32]
 
     with state_transaction() as conn:
+        key = wt.registered_checkout_key(conn, cwd, args.channel, key)
         receipt = conn.execute(
             'SELECT * FROM request_receipts WHERE caller_scope=? AND request_id=?', (scope, request_id),
         ).fetchone()
@@ -595,11 +620,23 @@ def cmd_exec_launch(args: argparse.Namespace) -> None:
             emit_json(queue_response(queued, deduplicated=True))
             return
 
-        if args.task_mode in WRITE_MODES:
+        managed = wt.check_launch(conn, key, launch)
+        git_checkout = os.name == 'nt' and bool(ntpath.splitdrive(key)[0]) and os.path.lexists(Path(key) / '.git')
+        if managed:
+            if args.channel != 'win':
+                raise CliError('wsl_worktree_not_enabled_v46', 'Managed checkout workers use Windows')
+            launch.update(worktree_id=managed['worktree_id'], creation_generation=managed['creation_generation'],
+                          worktree_path=managed['worktree_path'])
+        if (managed or git_checkout) and args.channel == 'win':
+            launch['job_guard'] = True
+        if git_checkout and args.channel == 'wsl':
+            launch['verify_wsl_checkout_exit'] = True
+        if args.task_mode in WRITE_MODES or managed:
             owner = workspace_blocker(conn, key)
-            if owner and not queue_on_lock:
-                raise CliError('workspace_locked', f'Workspace held by run {owner}', owner_run_id=owner)
-            head = queue_head(conn, key) if queue_on_lock else None
+            head = queue_head(conn, key) if queue_on_lock or managed else None
+            if (owner or head) and not queue_on_lock:
+                raise CliError('workspace_busy' if managed else 'workspace_locked',
+                               'Workspace is occupied or has a queued request', owner_run_id=owner)
             if owner or head:
                 # Freeze the resolved launch and its input before starting the waiter.
                 dependency = owner or head['depends_on_run_id']
@@ -610,6 +647,10 @@ def cmd_exec_launch(args: argparse.Namespace) -> None:
                     (queue_id, scope, request_id, key, dependency, payload_hash,
                      json.dumps({**launch, 'slug': slug}), prompt_bytes, user_prompt_bytes, now, now),
                 )
+                if managed:
+                    conn.execute('INSERT INTO worktree_queue VALUES(?,?,?,?,?)',
+                                 (queue_id, managed['worktree_id'], managed['creation_generation'],
+                                  managed['worktree_path'], now))
                 try:
                     spawn_detached('_queue-waiter', '--queue-id', queue_id)
                 except OSError as exc:
@@ -644,9 +685,12 @@ def claim_launch(conn, launch: dict, slug: str, key: str, payload_hash: str) -> 
         (run_id, request_id, key, meta['task_mode'], 'starting', 'not_needed', None,
          now, now, json.dumps(meta), json.dumps(status)),
     )
-    if meta['task_mode'] in WRITE_MODES:
+    if meta['task_mode'] in WRITE_MODES or meta.get('worktree_id'):
         conn.execute('INSERT OR REPLACE INTO workspace_locks VALUES (?,?,?,?,?,?,?)',
                      (key, run_id, None, None, 'active', now, now))
+    if meta.get('worktree_id'):
+        conn.execute('INSERT INTO worktree_runs VALUES(?,?,?,?,?)',
+                     (run_id, meta['worktree_id'], meta['creation_generation'], meta['worktree_path'], now))
     return meta, status
 
 
@@ -703,7 +747,7 @@ def start_claimed_run(meta: dict, status: dict, prompt_bytes: bytes, user_prompt
 def queue_head(conn, key: str):
     return conn.execute(
         """SELECT queue_id, depends_on_run_id FROM queued_launches
-           WHERE workspace_key=? AND status='queued' ORDER BY created_ts, queue_id LIMIT 1""",
+           WHERE workspace_key=? AND status='queued' ORDER BY rowid LIMIT 1""",
         (key,),
     ).fetchone()
 
@@ -718,6 +762,7 @@ def queue_response(row, *, deduplicated: bool = False) -> dict:
         **{key: row[key] for key in ('queue_id', 'caller_scope', 'request_id', 'workspace_key',
                                     'depends_on_run_id', 'launched_run_id', 'created_ts', 'updated_ts')},
         **{key: launch.get(key) for key in ('channel', 'model', 'effort', 'cwd', 'task_mode', 'chain_id')},
+        **{key: launch[key] for key in ('worktree_id', 'creation_generation', 'worktree_path') if key in launch},
         'state': row['status'], 'receipt_status': row['status'], 'deduplicated': deduplicated,
     }
 
@@ -745,8 +790,19 @@ def try_claim_queued_launch(queue_id: str) -> tuple[bool, tuple | None]:
         key = row['workspace_key']
         if queue_head(conn, key)['queue_id'] != queue_id:
             return True, None
+        launch = json.loads(row['launch_json'])
+        import worktree_state as wt
+        try:
+            managed = wt.check_launch(conn, key, launch)
+        except CliError as exc:
+            if exc.code == 'worktree_busy':
+                return True, None
+            conn.execute("UPDATE queued_launches SET status='aborted_workspace_invalid', updated_ts=? WHERE queue_id=?",
+                         (time.time(), queue_id))
+            conn.execute('DELETE FROM worktree_queue WHERE queue_id=?', (queue_id,))
+            return False, None
         predecessor = run_record(conn, row['depends_on_run_id'])
-        if predecessor['state'] in TERMINAL_STATES and predecessor['state'] != 'succeeded':
+        if not managed and predecessor['state'] in TERMINAL_STATES and predecessor['state'] != 'succeeded':
             conn.execute("UPDATE queued_launches SET status='aborted_dependency_failed', updated_ts=? WHERE queue_id=?",
                          (time.time(), queue_id))
             return False, None
@@ -760,16 +816,16 @@ def try_claim_queued_launch(queue_id: str) -> tuple[bool, tuple | None]:
                ORDER BY created_ts DESC, run_id DESC LIMIT 1""",
             (key,),
         ).fetchone()
-        if any(dep is None or dep['state'] != 'succeeded'
+        if not managed and any(dep is None or dep['state'] != 'succeeded'
                or dep['cleanup_state'] not in ('verified', 'not_needed') for dep in (predecessor, latest)):
             conn.execute("UPDATE queued_launches SET status='aborted_dependency_failed', updated_ts=? WHERE queue_id=?",
                          (time.time(), queue_id))
             return False, None
-        launch = json.loads(row['launch_json'])
         slug = launch.pop('slug')
         meta, status = claim_launch(conn, launch, slug, key, row['payload_hash'])
         conn.execute("UPDATE queued_launches SET status='launched', launched_run_id=?, updated_ts=? WHERE queue_id=?",
                      (meta['run_id'], time.time(), queue_id))
+        conn.execute('DELETE FROM worktree_queue WHERE queue_id=?', (queue_id,))
         return False, (meta, status, row['prompt'], row['user_prompt'])
 
 
@@ -802,6 +858,8 @@ def cancel_queued_launch(queue_id: str) -> dict | None:
         row = get_queued_launch(conn, queue_id)
         if row is None:
             return None
+        if row['status'] == 'cancelled':
+            conn.execute('DELETE FROM worktree_queue WHERE queue_id=?', (queue_id,))
         result = queue_response(row)
         result['cancelled'] = row['status'] == 'cancelled'
         result['cleanup_status'] = 'already_launched' if row['status'] == 'launched' else row['status']
@@ -816,7 +874,7 @@ def cmd_exec_queue_cancel(args: argparse.Namespace) -> None:
 
 
 def ensure_audit_viewer_best_effort() -> None:
-    if RUNS_DIR != COMMANDER_ROOT / 'runs':
+    if os.environ.get('WCC_DISABLE_AUTO_VIEWER') == '1' or RUNS_DIR != COMMANDER_ROOT / 'runs':
         return
     try:
         import runs_viewer
@@ -938,9 +996,16 @@ def cmd_exec_worker(args: argparse.Namespace) -> None:
                 or not status.get('worker_pid')):
             raise CliError('worker_already_claimed', 'Run is already claimed by another worker')
         status.update(state='running', started_ts=t0, worker_pid=my_pid, worker_ctime=my_ctime)
+        if meta.get('worktree_id') or meta.get('job_guard'):
+            # A supervisor dying without a Job accounting receipt must leave a blocking state.
+            status.update(cleanup_state='failed', job_verification='pending')
         if meta['channel'] == 'wsl':
             status['wsl_run_token'] = uuid.uuid4().hex
         save_run_status(conn, run_dir, status)
+
+    if meta.get('worktree_id') or meta.get('job_guard'):
+        exec_job_worker(run_dir, meta, status)
+        return
 
     deadline = meta['deadline']
     proc = None
@@ -958,6 +1023,8 @@ def cmd_exec_worker(args: argparse.Namespace) -> None:
         else:
             cmd = [*wsl_guard_command('start', run_dir, status['wsl_run_token']),
                    '/usr/bin/timeout', '-k', '10s', f'{deadline}s', WSL_CODEX_BIN, *options]
+        if os.environ.get('WCC_TEST_WORKER_CMD'):
+            cmd = test_worker_command()
 
         cleanup_info = None
         timed_out = False
@@ -1004,6 +1071,11 @@ def cmd_exec_worker(args: argparse.Namespace) -> None:
                 state = 'succeeded' if turn_completed and has_body else 'finished_unverified'
             status.update(state=state, exit_code=proc.returncode, session_id=session_id,
                           turn_completed=turn_completed, report_file=str(report_path) if has_body else None)
+            if meta.get('verify_wsl_checkout_exit'):
+                cleanup_info = clean_wsl_run(run_dir, status)
+                cleanup_ok = cleanup_info['terminated']
+                status.update(cleanup_state='verified' if cleanup_ok else 'failed',
+                              cleanup_verified=cleanup_ok, cleanup_detail=cleanup_info)
             if state == 'failed' and not session_id and not turn_completed:
                 status['failure_kind'] = 'infrastructure'
     except Exception as exc:
@@ -1021,6 +1093,95 @@ def cmd_exec_worker(args: argparse.Namespace) -> None:
                 status['cleanup_state'] = fresh['cleanup_state']
             # The process has no remaining work after publishing its terminal receipt.
             save_run_status(conn, run_dir, status, finalizing_worker=True)
+
+
+def test_worker_command():
+    # The override is available only with explicit isolated test settings.
+    root = Path(os.environ.get('WCC_WORKTREES_ROOT', '')).resolve()
+    if (os.environ.get('WCC_DISABLE_AUTO_VIEWER') != '1' or not os.environ.get('WCC_WORKTREES_ROOT')
+            or not root.is_relative_to(Path(tempfile.gettempdir()).resolve())
+            or not COMMANDER_ROOT.is_relative_to(Path(tempfile.gettempdir()).resolve())):
+        raise CliError('test_worker_not_isolated', 'Test worker requires a temporary Commander copy and worktree root')
+    argv = json.loads(os.environ['WCC_TEST_WORKER_CMD'])
+    if not isinstance(argv, list) or not argv or not all(isinstance(arg, str) and arg for arg in argv):
+        raise CliError('invalid_test_worker', 'Test worker must be a JSON argv')
+    return argv
+
+
+def exec_job_worker(run_dir, meta, status):
+    from windows_job import Job
+    import worktree_state as wt
+
+    job = None
+    result = {'state': 'failed', 'failure_kind': 'infrastructure'}
+    verification_failed = False
+    try:
+        with state_transaction() as conn:
+            wt.check_launch(conn, meta['workspace_key'], meta)
+        prompt = run_dir / 'prompt.txt'
+        if hashlib.sha256(prompt.read_bytes()).hexdigest() != meta['prompt_sha256']:
+            raise CliError('prompt_hash_mismatch', 'Stored prompt differs from launch receipt')
+        if os.environ.get('WCC_TEST_WORKER_CMD'):
+            cmd = test_worker_command()
+        else:
+            cmd = [find_win_codex(), 'exec', '--dangerously-bypass-approvals-and-sandbox', '--skip-git-repo-check',
+                   '-m', meta['model'], '-c', 'model_reasoning_effort=' + json.dumps(meta['effort']),
+                   '--json', '-C', meta['cwd'], '-']
+        job = Job()
+        with (prompt.open('rb') as stdin, (run_dir / OUTPUT_LOGS[0]).open('wb') as stdout,
+              (run_dir / OUTPUT_LOGS[1]).open('wb') as stderr):
+            with state_transaction() as conn:
+                _, fresh = read_run(run_dir, conn)
+                if not fresh.get('cancel_requested'):
+                    env = wt.git_env(worker=True) if meta.get('worktree_id') else os.environ
+                    job.start(cmd, meta['cwd'], env, stdin, stdout, stderr)
+                    _, ctime = get_win_process_info(job.pid)
+                    fresh.update(child_pid=job.pid, child_ctime=ctime)
+                    save_run_status(conn, run_dir, fresh)
+            if job.pid:
+                deadline = time.monotonic() + meta['deadline']
+                while True:
+                    _, fresh = read_run(run_dir)
+                    left = deadline - time.monotonic()
+                    if fresh.get('cancel_requested'):
+                        result = {'state': 'cancelled', 'cancelled_ts': time.time()}
+                        break
+                    if left <= 0:
+                        result = {'state': 'timed_out'}
+                        break
+                    if job.wait_slice(min(left, 0.2)):
+                        if not job.verify_empty():
+                            raise OSError('Job contains processes after child exit')
+                        session, body, complete = decode_codex_jsonl(
+                            (run_dir / OUTPUT_LOGS[0]).read_text(encoding='utf-8', errors='replace'))
+                        report = run_dir / 'codex_report.md'
+                        if body and body.strip():
+                            atomic_write_bytes(report, body.encode('utf-8'))
+                        state = 'failed' if job.returncode else ('succeeded' if complete and body else 'finished_unverified')
+                        result = dict(state=state, exit_code=job.returncode, session_id=session, turn_completed=complete,
+                                      report_file=str(report) if report.is_file() else None)
+                        if state == 'failed' and not session and not complete:
+                            result['failure_kind'] = 'infrastructure'
+                        break
+            else:
+                result = {'state': 'cancelled', 'cancelled_ts': time.time()}
+    except BaseException as exc:
+        result.update(state='failed', error=f'{type(exc).__name__}: {exc}', exit_code=-1)
+    finally:
+        if job is not None:
+            try:
+                verification_failed = not job.verify_empty()
+            finally:
+                job.close()
+        with state_transaction() as conn:
+            _, fresh = read_run(run_dir, conn)
+            if fresh.get('cancel_requested') and result['state'] != 'timed_out':
+                result.update(state='cancelled', cancelled_ts=time.time())
+            fresh.update(result, cleanup_state='failed' if verification_failed else 'verified',
+                         cleanup_verified=not verification_failed, job_active_processes=None if verification_failed else 0,
+                         job_verification='unknown' if verification_failed else 'verified',
+                         duration_sec=round(time.time() - status['started_ts'], 2))
+            save_run_status(conn, run_dir, fresh, finalizing_worker=True)
 
 
 def sample_output(run_dir: Path) -> dict[str, tuple[int, float]]:
@@ -1094,6 +1255,9 @@ def cmd_exec_cancel(args: argparse.Namespace) -> None:
 
 
 def cancel_run(run_dir: Path) -> tuple[dict, int]:
+    meta, _ = read_run(run_dir)
+    if meta.get('worktree_id') or meta.get('job_guard'):
+        return cancel_job_run(run_dir)
     run_id = run_dir.name
     with state_transaction() as conn:
         meta, data = read_run(run_dir, conn)
@@ -1167,9 +1331,43 @@ def cancel_run(run_dir: Path) -> tuple[dict, int]:
     }, int(not success)
 
 
+def cancel_job_run(run_dir):
+    run_id = run_dir.name
+    with state_transaction() as conn:
+        _, status = read_run(run_dir, conn)
+        if status['state'] in TERMINAL_STATES:
+            return dict(run_id=run_id, cancelled=False, cleanup_status='already_terminal',
+                        cleanup_state=status['cleanup_state'], state=status['state']), int(status['cleanup_state'] == 'failed')
+        if not status.get('worker_pid'):
+            return dict(run_id=run_id, cancelled=False, cleanup_status='awaiting_worker_start'), 1
+        status['cancel_requested'] = True
+        save_run_status(conn, run_dir, status)
+    deadline = time.monotonic() + 8
+    while time.monotonic() < deadline:
+        _, status = read_run(run_dir)
+        if status['state'] in TERMINAL_STATES:
+            success = status['cleanup_state'] == 'verified'
+            return dict(run_id=run_id, cancelled=success and status['state'] == 'cancelled',
+                        cleanup_status='terminated_verified' if success else 'terminate_failed',
+                        cleanup_state=status['cleanup_state'], state=status['state']), int(not success)
+        alive, reason = is_pid_alive(status.get('worker_pid'), status.get('worker_ctime'))
+        if not alive and reason in ('exited', 'pid_reused') and status['state'] != 'starting':
+            with state_transaction() as conn:
+                _, status = read_run(run_dir, conn)
+                if status['state'] not in TERMINAL_STATES:
+                    status.update(state='finished_unverified', cleanup_state='failed', cleanup_verified=False)
+                    save_run_status(conn, run_dir, status)
+            return dict(run_id=run_id, cancelled=False, cleanup_status='job_verification_unavailable',
+                        cleanup_state=status['cleanup_state'], state=status['state']), 1
+        time.sleep(0.1)
+    return dict(run_id=run_id, cancelled=False, cleanup_status='cleanup_in_progress'), 1
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = JsonArgumentParser(description='Web Gemini -> Local Codex Commander CLI')
     sub = p.add_subparsers(dest='cmd', required=True)
+    import worktree_state
+    worktree_state.add_commands(sub)
 
     sp = sub.add_parser('lookup')
     sp.add_argument('--query', default='')
@@ -1220,13 +1418,15 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument('--channel', required=True, choices=('win', 'wsl'))
     sp.add_argument('--permission-profile', default='dev_full', choices=('dev_full', 'protected_ro'))
     sp.add_argument('--request-id', default=None)
-    sp.add_argument('--caller-scope', default='local_cli')
+    sp.add_argument('--caller-scope')
     sp.add_argument('--task-mode', choices=TASK_MODES, default='default')
     sp.add_argument('--prompt', default=None)
     sp.add_argument('--prompt-file', default=None)
     sp.add_argument('--user-prompt', default=None)
     sp.add_argument('--user-prompt-file', default=None)
     sp.add_argument('--cwd', default=None)
+    sp.add_argument('--worktree-id')
+    sp.add_argument('--strict-push-sandbox', action='store_true')
     sp.add_argument('--model', default=DEFAULT_MODEL)
     sp.add_argument('--effort', default=DEFAULT_EFFORT)
     sp.add_argument('--deadline', type=int, default=3600)
@@ -1286,4 +1486,5 @@ def main() -> None:
 
 
 if __name__ == '__main__':
+    sys.modules['commander_cli'] = sys.modules[__name__]
     main()
