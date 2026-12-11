@@ -1,0 +1,30 @@
+你正在 D:\src\quant-report-replay\strategy_research_pipeline（分支 feat/local-neon-v4）执行定向缺陷修复施工（task_mode=build）。
+
+【真实报错根因】
+后台 2014–2026 数据湖 bootstrap 在完成 2014 全年 245 个交易日日频核心表拉取和覆盖校验后，在 tx.upsert('dividend', frame) 阶段于 shared_data_lake.py:322 抛出：
+  ValueError: 表 dividend 必填日期列 ann_date 存在空值
+
+已用本地真实 Tushare 复现定位到典型样本：
+  ts_code=600009.SH, end_date=20260630, ann_date=None, div_proc='股东提议', imp_ann_date=None, ex_date=None, pay_date=None, cash_div_tax=NaN
+
+【修复要求】
+1. 修复 shared_data_lake.py 中 dividend 的规范化与 PIT 可见性逻辑：
+   - 允许上游 dividend 记录中 ann_date 为空（不再因单条未公告/早期记录整批中断 bootstrap）；
+   - 严格防前视偏差（PIT）：
+     a) 若 ann_date 存在，沿用现有逻辑（pit_date = max(ann_date, imp_ann_date) 或实施记录 max(ann_date, ex_date)）；
+     b) 若 ann_date 为空但存在可用实施/除权/登记/派息日期（imp_ann_date、ex_date、record_date、pay_date、div_listdate 中任意非空），将 ann_date 规范化为 ''，并保守取这些可用日期中的最晚日期作为 pit_date（绝不早于实际可见日）；
+     c) 若上述所有可见日期（ann_date/imp_ann_date/ex_date/record_date/pay_date/div_listdate）全部为空（如 600009.SH 20260630 股东提议空占位行），明确将其作为无有效公告日的未成型占位行剔除（并在需要时记录数量/日志），绝不让无日期占位行污染 PIT 分红表或中断落盘；
+     d) 确保过滤后若全部为空仍按原有“写入数据为空”报错（不静默吞掉整表异常），且确保 lake_adapter.py 实时读取 dividend 复用同一套规范化逻辑。
+2. 顺带排查并加固其他历史全量表（financial_pit / namechange / industry_pit / stock_basic）的日期空值边界：
+   - 例如 financial_pit 若遇 ann_date 为空但 f_ann_date 非空时用 f_ann_date 兜底，两者均空且属于历史无公告日脏行时明确安全处理（确保不引入前视偏差）；
+   - 清理 data_lake_updater.py 中 tushare_query / pd.concat 产生的空列 FutureWarning（仅拼接非空页/列），减少 stderr 噪音。
+3. 实测验证：
+   - 在 test_shared_data_lake_and_parity.py 新增单元测试覆盖：dividend 中 ann_date=None 且全日期为空的“股东提议”行安全剔除、ann_date=None 但有 imp_ann_date/ex_date 时保守计算 pit_date、以及正常行保持原行为不变；
+   - 用真实 Tushare 抽样（至少包含 600009.SH 与 600519.SH 的完整 dividend 历史）验证 _normalize_df('dividend', ...) 无报错且 pit_date 合法；
+   - 运行 D:\src\qmt_gate\.venv\Scripts\python.exe -B -m pytest -q test_shared_data_lake_and_parity.py test_web_pulse_v42_smooth.py test_data_source_capability_profile.py test_data_source_router.py 全部通过。
+
+【红线约束】
+- 严禁访问 8001/8003 交易端口，严禁触碰 D:\QuantDataLake\cn_daily_v1、正式账本/邮箱/inbox/strategies.sqlite3；
+- 严禁 git commit 或 git push（由定时巡检验收后统一提交）。
+
+只汇报实测证据（运行过的命令、真实输出、精确文件路径与行号）。严禁输出“既不肯定也不否定”的模棱两可总结，严禁拿通用理论免责声明代替实测结论；能确认通过的明确写通过，已证实失败的给出根因，确实未测到的明确列出未测项和阻断原因。

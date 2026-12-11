@@ -1,0 +1,27 @@
+你正在 D:\src\quant-report-replay\strategy_research_pipeline（分支 feat/local-neon-v4）执行定向缺陷修复施工（task_mode=build）。
+
+【真实报错根因与扩展复现】
+后台 2014–2026 数据湖 bootstrap 已成功提交 2014、2015、2016、2017、2018 五整年快照（current.json 指向 2018 快照），在 2019 年批次提交前于 data_lake_updater.py:516 抛出：
+  RuntimeError: stk_limit 全市场键覆盖不符，阻断发布：2019-07-22 缺 1 ['688033.SH']，越界 0 []
+
+同时用本地真实 Tushare 实测抽查了 2019–2023 四个关键历史制度切换日，发现同类历史辅表档案缺口：
+1. 2019-07-22（科创板开市首日）：688033.SH（天宜上佳，科创板首批上市、前 5 日无涨跌停）在 daily 有成交，但 Tushare stk_limit 漏录该 1 条记录。
+2. 2021-11-15（北交所开市首日）：多只 920xxx.BJ 北交所股票在 daily 有成交，但 Tushare 在早期北交所交易日的 stk_limit、adj_factor、daily_basic 缺失这批 .BJ 记录。
+
+【修复要求】
+1. 修复 data_lake_updater.py 中的 _validate_daily_coverage（及必要时的历史辅表处理）：
+   - **近期增量更新（非 historical_dates，如最近 5 个开市日）必须继续保持 100% 严格零容忍**，缺 1 行即阻断发布（绝不放松既有单元测试如 test_final_05_missing_non_sampled_key_aborts_publication 的严格校验！）。
+   - **仅对 historical_dates（历史 bootstrap 回填区间）**：
+     a) 对 stk_limit：如果某交易日在 daily_raw 有成交但 stk_limit 缺少数键，且属于已证实的无涨跌停新股/科创板/北交所早期等极低比例档案缺口（缺失率 <= HISTORICAL_MASTER_MAX_GAP 或极严格比例上限，例如 <= 1.0%，同时保证总覆盖率 >= 99%），不要整年阻断，而是记录审计日志/coverage_exceptions（若属于新上市前 5 日或 .BJ 缺失 stk_limit，可选择明确记录例外或保持原表不造假数据）；
+     b) 对 adj_factor / daily_basic：同样在 historical_dates 下，针对早期北交所（.BJ）等上游真实缺失（如 2021-11-15），在缺失键极少且总差异率 <= 1.0%（同时绝不放行任意整日空表或 6000 条截断）时记录 warning 与 coverage_exceptions 放行，避免 2021–2026 bootstrap 在北交所早期交易日再次中断；
+     c) 任何非 historical_dates（常规日更）或超出极低阈值（> 1.0%）的历史缺行仍必须硬阻断发布！
+2. 实测验证：
+   - 用本地真实 Tushare 数据（在临时目录，严禁触碰 D:\QuantDataLake\cn_daily_v1）实测验证 2019-07-22、2020-08-24、2021-11-15、2023-04-10 这 4 个真实历史交易日通过 _validate_daily_coverage（传入 historical_dates）无报错；
+   - 在 test_shared_data_lake_and_parity.py 新增单元测试覆盖：historical_dates 下极低比例辅表缺口（如 688033.SH 缺 stk_limit / 早期 .BJ 缺辅表）记录例外并放行，而常规日更（非 historical_dates）缺 1 行或历史缺失超阈值仍严格阻断；
+   - 运行 D:\src\qmt_gate\.venv\Scripts\python.exe -B -m pytest -q test_shared_data_lake_and_parity.py test_web_pulse_v42_smooth.py test_data_source_capability_profile.py test_data_source_router.py 全部通过。
+
+【红线约束】
+- 严禁访问 8001/8003 交易端口，严禁触碰 D:\QuantDataLake\cn_daily_v1、正式账本/邮箱/inbox/strategies.sqlite3；
+- 严禁 git commit 或 git push（由定时巡检验收后统一提交并 --resume 续跑 2019–2026）。
+
+只汇报实测证据（运行过的命令、真实输出、精确文件路径与行号）。严禁输出“既不肯定也不否定”的模棱两可总结，严禁拿通用理论免责声明代替实测结论；能确认通过的明确写通过，已证实失败的给出根因，确实未测到的明确列出未测项和阻断原因。

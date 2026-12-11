@@ -1,0 +1,48 @@
+请对 D:\src\quant-report-replay\strategy_research_pipeline 下已完成第二轮修复的共享数据湖、Stage 4.5 实时数据复核、Stage 5 门禁及 WSL2 孤儿清理代码执行第三轮严格复审（gate=strict）。
+
+【审查范围】
+1. D:\src\quant-report-replay\strategy_research_pipeline\runtime_placement.py
+2. D:\src\quant-report-replay\strategy_research_pipeline\shared_data_lake.py
+3. D:\src\quant-report-replay\strategy_research_pipeline\data_lake_updater.py
+4. D:\src\quant-report-replay\strategy_research_pipeline\live_parity_gate.py
+5. D:\src\quant-report-replay\strategy_research_pipeline\web_pulse_v42_smooth.py
+6. D:\src\quant-report-replay\strategy_research_pipeline\dual_audit_runner.py
+7. D:\src\quant-report-replay\strategy_research_pipeline\test_shared_data_lake_and_parity.py
+
+【重点核验第二轮全部 11 条问题是否已彻底关闭且无新回归】
+- DL2-001: runtime_placement.py 使用 wsl.exe --exec，在真实 Ubuntu-24.04 上验证退出码 7 保留、超时清理 setsid 子进程、Windows 强杀 wsl.exe 后 Linux 看门狗按完整 QUANT_WSL_RUN_TAG 清理且不误杀并发 worker。
+- DL2-002: Stage 4.5 排除了缓存 quotes 文件，禁止仅靠复制冻结行情获得 PARITY_PASS；合法拉取新实时行情并写入 live_data_provenance.json 时能独立封存且不误触 BLOCKED_S3；验证来源/覆盖/输入与消费哈希绑定。
+- DL2-003: Stage 4.5 仅通过子进程 extra_env 传递 bypass，绝不修改父进程 os.environ，多线程并发无串扰残留。
+- DL2-004: shared_data_lake.py 重拉校验拒绝前缀截断与中间交易日缺失；data_lake_updater.py 对账读取暂存快照 tx.read_staged_table('daily_raw')。
+- DL2-005: current.json 为单一权威提交点；Windows 读进程占用根 manifest.json 时提交结果与读者可见状态一致，且兼容清单失败独立报告。
+- DL2-006: data_lake_updater.py 仅剔除可证实全天停牌，盘中临停和同日 S+R 必须参与跨源对账。
+- DL2-007: Stage 4.5 排除主回放已绑定的 submission_evidence.json，从实时底稿重绑并将 live evidence_status == 'clear' 纳入门禁。
+- DL2-008: Stage 4.5 同一候选二次重入能安全清理只读 .kernel/account_checks.py，不再报 WinError=5。
+- DL2-009: dual_audit_runner.py 与 build_audit 共用 live_parity_gate.validate_live_parity_receipt，省略 state['live_parity'] 元数据或指纹失配时必拒。
+- DL2-010: industry_pit 的 out_date 在两条读取分支均严格左闭右开（in_date <= date < out_date）。
+- DL2-011: trade_cal 的 is_open 规范化为 int8（0/1），拒绝空值与非法值。
+
+【红线约束】
+- 严格只读审查，严禁修改仓库代码、严禁 git commit/push、严禁访问交易端口 8001/8003、严禁触碰 D:\src\new_policy_test 或正式 163 邮箱。
+- 所有探针必须在临时目录运行并在结束后清理自身创建的临时进程/文件。
+- 使用 D:\src\qmt_gate\.venv\Scripts\python.exe 运行 pytest test_shared_data_lake_and_parity.py 及你的探针。
+
+【输出格式（gate=strict 强制）】
+不要输出 APPROVE/RETURN。请仅输出严格合法的 JSON 对象：
+{
+  "findings": [
+    {
+      "id": "DL3-001",
+      "severity": "P0|P1|P2",
+      "rule_id": "...",
+      "file_and_line": "file.py:123",
+      "real_trigger": "...",
+      "repro_cmd": "...",
+      "depends_on_unrealistic_tamper": false,
+      "summary": "..."
+    }
+  ]
+}
+若全部 11 条均已关闭且未发现新的真实工程缺陷，请返回 {"findings": []}。
+
+只汇报实测证据（运行过的命令、真实输出、精确文件路径与行号）。严禁输出“既不肯定也不否定”的模棱两可总结，严禁拿通用理论免责声明代替实测结论；能确认通过的明确写通过，已证实失败的给出根因，确实未测到的明确列出未测项和阻断原因。

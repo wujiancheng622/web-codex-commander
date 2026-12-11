@@ -1,0 +1,12 @@
+[
+  {
+    "rule_id": "BYPASS_SANDBOX_WIN_REQUIRED",
+    "reason": "Human-supervised dev_full Windows CLI trade-off only: Windows codex exec --sandbox read-only triggers orchestrator_helper_exit_nonzero. Protected tasks must use --permission-profile protected_ro (Channel A sandbox) and never fall back to bare Channel B.",
+    "scope": "commander_cli.py"
+  },
+  {
+    "rule_id": "WSL_SECONDARY_PROBE",
+    "reason": "Avoid spawning a secondary wsl.exe during cancel to prevent hangs when WSL is stopped/suspended; Linux timeout -k 10s plus Windows taskkill /F /T and separated cleanup_state handle recovery.",
+    "scope": "commander_cli.py"
+  }
+]

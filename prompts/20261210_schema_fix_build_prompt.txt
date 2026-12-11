@@ -1,0 +1,53 @@
+你正在 D:\src\quant-report-replay\strategy_research_pipeline（分支 feat/local-neon-v4）执行一次性收口施工（task_mode=build）。请按以下审核实测清单（来自 20261210_225707_422afb53_schema_field_audit 的 SCH-001..SCH-024，外加 2014 真实 bootstrap 刚触发的 stk_limit 非正值报错）一次性修复全部问题，并跑通全部回归与新增单测。
+
+【模块 1：修复 2014–2026 真实历史 bootstrap 阻断项（P0/P1，必先解决）】
+1. stk_limit 历史非正占位值（实测 2014 年 bootstrap 报错：ValueError: 表 stk_limit 价格/因子/市值列 up_limit 存在非正值）：
+   - 查实 2014 年 Tushare stk_limit 出现 up_limit<=0 或 down_limit<0 的真实样本（无涨跌幅限制/首日/特殊标的占位）；
+   - 在 shared_data_lake.py 中对 stk_limit 明确区分“无涨跌幅限制占位（如 up_limit<=0 或 >=999999 / down_limit<=0）”并设置 has_price_limit=False，不再误把合法的历史无涨跌停占位当作非法价格拒收，同时继续拦截真实负值异常。
+2. SCH-001（2014 历史主档与代码变更覆盖冲突）：
+   - 实测 2014-01-02 时 stock_basic(L/D/P) 与 daily 差 7 键（缺 000693.SZ/000751.SZ/600087.SH/600385.SH，越界 000022.SZ/000043.SZ/300114.SZ，其中 000022.SZ 为更码旧代码）。
+   - 修复 _validate_daily_coverage 与历史主档校验逻辑：对近期增量更新（如最近 5 个开市日）继续严格执行全市场零容忍覆盖校验；对历史回填/bootstrap 区间（存在历史代码重映射或 Tushare 早期 suspend_d/stock_basic 档案残缺的早期年份），在核验 daily_raw/adj_factor/stk_limit/daily_basic 四表互相键一致（且缺失占比极低并记录审计日志/warning）的前提下放行历史已知档案缺口，绝不放行四表互缺或截断。
+3. SCH-002（cb_daily_raw 零成交占位行）：
+   - 实测 2014-01-02 110009.SH 的 open=high=low=vol=amount=0，close=pre_close=95.22。
+   - 在 shared_data_lake.py 中对 cb_daily_raw（及必要时 etf_daily_raw）：当 vol==0 且 amount==0 且 close>0 时，允许将 open/high/low==0 规范化为 close（或显式标记零成交占位），同时继续严格拒绝 vol>0 时的任何非正 OHLC！
+4. SCH-003（namechange 起始区间基线）：
+   - bootstrap 拉 namechange 时，首年不仅拉当年的区间，还要确保拉取覆盖 start_date 之前已生效并延续至 start_date 的历史名称/ST 基线（例如在首年一次拉全量 namechange 无日期过滤，或按分段覆盖 1990-01-01..end_date，利用分页一次拉齐全部历史更名记录，仅需几次请求！）。
+5. SCH-004（financial_pit 主键冲突）：
+   - 实测 balancesheet_vip(20131231) 002961.SZ 同主键存在 comp_type=2 与 comp_type=7 两条不同记录。
+   - 在 shared_data_lake.py 的 financial_pit 主键中纳入 comp_type（缺失时补空串），避免静默覆盖不同报表口径记录。
+6. SCH-005（dividend 主键冲突）：
+   - 实测 dividend(600519.SH) 同主键存在同日两条不同分红数值（如 27.673 vs 27.624）。
+   - 在 shared_data_lake.py 的 dividend 规范化中，将区分方案的关键列（如 cash_div_tax / stk_div 或完整去重键，或优先保留有更多实施字段/非空值的确定性排序规则）明确化，确保同键异值行为确定且可追溯，不依赖上游随机行序。
+
+【模块 2：修复 Stage 4.5 实时读取与缓存读 100% 字段/单位/排序/语义同构（SCH-006..SCH-024）】
+7. SCH-006 & SCH-007（单位 + 派生列统一）：
+   - data_lake_updater.py 的 qmt_fetch_raw_ohlcv 增加 amount_divisor 参数（daily_raw/etf_daily_raw/index_daily 除以 1000.0 为千元，cb_daily_raw 除以 10000.0 为万元，与 Tushare 完全一致）；
+   - 保留 QMT 原生 preClose 映射为 pre_close，并计算 change = round(close - pre_close, 4) 与 pct_chg = round((close / pre_close - 1) * 100, 4)（pre_close > 0 时），使 QMT 8002 与 Tushare 返回完全相同的 11 列。
+8. SCH-008（全链路全局主键升序排序）：
+   - shared_data_lake.py 的 read_table 跨分区合并后强制按完整 pk 升序排序；
+   - lake_adapter.py 实时模式返回前统一按完整 pk 升序排序并对齐日期格式/关键列类型。
+9. SCH-009（trade_cal 口径对齐）：
+   - QMT /api/v1/trading_calendar 传正确参数 start_time/end_time；当请求完整日历（包含休市日/is_open=0）、需要 pretrade_date、或 end_date > 今天（含未来日历）时直接路由到 Tushare；统一 is_open 为 int8、日期列为 ISO YYYY-MM-DD。
+10. SCH-010/011/012/013/015/016/017/018（其余表实时与缓存语义对齐）：
+    - dividend：实时读拉足历史后经 _normalize_df 计算 pit_date 再按 pit_date 过滤窗口；
+    - financial_pit：实时读默认对齐缓存三大表口径（若未指定 statement_type，明确说明或支持 income/balancesheet/cashflow 合并并补齐 statement_type、f_ann_date、pit_date；若显式指定 fina_indicator 则独立处理）；
+    - industry_pit：实时读合并 is_new=Y/N、补 src='SW2021'、out_date 空值统一为 ''，并按生效区间重叠（in_date <= end 且 (out_date == '' or out_date > start)）筛选；
+    - index_weight：实时回退 Tushare 时正确使用 index_code（而非 ts_code）查询；
+    - stock_basic：实时读合并 L/D/P 防止幸存者偏差，并规范化 ISO 日期；
+    - namechange：实时读拉足历史并按生效区间重叠筛选，统一 ISO 日期与空字符串；
+    - stk_limit：实时读补齐 has_price_limit 布尔列；
+    - suspend_d：实时与缓存统一空表列集合与 suspend_timing 空串哨兵。
+11. SCH-019/020（Tushare 分页截断与 ETF 区间查询）：
+    - tushare_query 识别各端点真实上限（例如 cb_daily 单页上限 2000，或对已知低上限端点配置表/检测满页继续翻页），防止 2000 行静默截断；
+    - lake_adapter.py 对 etf_daily_raw 无 symbols 的区间读自动按交易日拆分调用 fund_daily。
+12. SCH-014/021/022/023/024（Router、画像与 422 策略对齐）：
+    - lake_adapter.py 复用 data_source_router.py 的 HTTP 422 禁止静默降级规则（遇到 422 直接抛出 NonFallbackClientError）；
+    - 对齐 data_source_capability_profile.json / DATA_SOURCE_CAPABILITIES.md / data_source_router.py 与 lake_adapter.py 关于 QMT index_weight（样本为空）与 cb_daily 的状态说明和路由规则；
+    - 统一 fields 参数解析（支持 list 与逗号字符串）并在 QMT/Tushare 两条路径一致投影输出；
+    - 在 manifest 中或文档中明确逐表更新元数据（区分 6 张日更表与 9 张扩展表）。
+
+【验证与红线】
+- 必须用 D:\src\qmt_gate\.venv\Scripts\python.exe -B -m pytest -q test_shared_data_lake_and_parity.py test_web_pulse_v42_smooth.py test_data_source_capability_profile.py 跑通全量测试（新增覆盖上述关键修复的单元测试），并实测用 2014-01-02 真实 Tushare 样本验证 stk_limit / cb_daily_raw / _validate_daily_coverage 通过无报错！
+- 严禁访问 8001/8003 交易端口，严禁触碰 D:\QuantDataLake\cn_daily_v1、正式账本/邮箱/inbox/strategies.sqlite3，严禁 git commit 或 git push（由主控验收后统一提交）。
+
+只汇报实测证据（运行过的命令、真实输出、精确文件路径与行号）。严禁输出“既不肯定也不否定”的模棱两可总结，严禁拿通用理论免责声明代替实测结论；能确认通过的明确写通过，已证实失败的给出根因，确实未测到的明确列出未测项和阻断原因。

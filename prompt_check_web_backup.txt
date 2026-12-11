@@ -1,0 +1,12 @@
+任务：对 D:\CodexTasks\quant-web-backup-pipeline 执行只读核心脚本核查，并运行 test_web_backup.py 验证是否全部跑通。
+
+具体检查项：
+1. 核查 D:\CodexTasks\quant-web-backup-pipeline 目录下的核心脚本（至少覆盖根目录全部 .py 文件：web_backup_cli.py、step_orchestrator.py、codex_bg_runner.py、qmt_ro_helper.py、probe_wsl.py、probe_tushare_ftshare_wsl.py、test_web_backup.py，并对照 README_WEB_BACKUP.md 核实），逐一说明每个脚本的核心职责、主要入口/子命令、关键依赖或调用关系，并给出精确文件路径与关键行号。
+2. 使用项目虚拟环境 D:\qrrotation-chrome-20261205\venv\Scripts\python.exe 运行 test_web_backup.py（如 -B -X utf8 -m unittest -v test_web_backup.py），逐项核对每个测试用例是否跑通，汇报完整执行命令、退出码、通过/失败/跳过计数、耗时及关键输出；如有失败，给出精确报错与根因。
+3. 跑完测试后确认工作区无残留修改或锁文件遗留（如检查 runtime_web\web_worker.lock 状态）。
+
+红线与边界约束：
+- 严格只读核查源码：严禁修改任何源码、配置文件或正式数据库；仅允许运行 test_web_backup.py 本身。
+- 严禁触碰模拟/实盘交易端口（8001 / 8003），严禁下单/撤单，严禁改动实盘或模拟账本，严禁向正式 inbox 投放 PDF，严禁修改正式 strategies.sqlite3 或正式 queue.sqlite3，严禁发送真实 163 邮件（禁止 --send-smtp），严禁重启服务或执行 git push。
+
+只汇报实测证据（运行过的命令、真实输出、精确文件路径与行号）。严禁输出“既不肯定也不否定”的模棱两可总结，严禁拿通用理论免责声明代替实测结论；能确认通过的明确写通过，已证实失败的给出根因，确实未测到的明确列出未测项和阻断原因。

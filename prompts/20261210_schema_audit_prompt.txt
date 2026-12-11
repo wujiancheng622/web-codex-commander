@@ -1,0 +1,31 @@
+你正在对 D:\src\quant-report-replay\strategy_research_pipeline（分支 feat/local-neon-v4）执行只读结构化质量门禁审核（gate=strict）。严禁修改任何代码、配置文件或数据文件。
+
+【审核目标】
+全面核查三大数据源（QMT 8002、Tushare 5000、FtShare Free）在以下文件中的接口定义、字段映射、等级状态、数据类型/单位、排序方向、缺失/空值语义、以及跨源一致性：
+1. data_source_capability_profile.json 与 DATA_SOURCE_CAPABILITIES.md
+2. data_source_router.py
+3. shared_data_lake.py（全部 15 张 CORE_TABLES 及 _normalize_df）
+4. data_lake_updater.py（bootstrap 与 incremental 拉取、qmt_fetch_raw_ohlcv、跨源对账）
+5. lake_adapter.py（缓存读模式 vs Stage 4.5 实时优先 QMT 8002 + 自动回退 Tushare 模式）
+
+【必须逐项实测核对的重点】
+A. 逐表核对 15 张 CORE_TABLES 在缓存读（Tushare Parquet）与 Stage 4.5 实时读（QMT 8002 优先 -> Tushare 回退）下的列名集合、数据类型、单位（特别核查 daily_raw/etf_daily_raw/index_daily 的 amount 千元 vs cb_daily_raw 的 amount 万元 10 倍差异，以及 vol 手/张/股差异）、日期格式、以及返回行排序方向（Tushare 降序 vs QMT 升序 vs Parquet 主键升序）。
+B. 核对已实测发现的线索并挖掘所有其他同类隐患：
+   - 线索 1：qmt_fetch_raw_ohlcv 缺少 pre_close / change / pct_chg 派生列；
+   - 线索 2：qmt_fetch_raw_ohlcv 对 cb_daily_raw 将元除以 1000（千元），但 Tushare cb_daily 的 amount 是万元（10 倍差异）；
+   - 线索 3：lake_adapter.py 实时模式返回前未统一调用规范化与按主键升序排序；
+   - 线索 4：trade_cal 在 QMT 8002（仅返回 is_open=1 开市日，缺 pretrade_date 与休市日）与 Tushare（返回全部自然日含 is_open=0 与 pretrade_date）之间的行为差异；
+   - 扩展检查：index_weight、financial_pit、dividend、industry_pit、namechange、daily_basic、stk_limit、suspend_d、stock_basic 的字段/单位/排序/PIT 日期语义在数据画像与适配器间是否一致；
+   - 检查 data_source_capability_profile.json 中三大数据源（qmt_8002、tushare_5000、ftshare_free）每个接口的状态等级（supported/partial/unsupported）、字段列表与 data_source_router.py / lake_adapter.py 是否存在冲突或过时（如 cb_daily_raw 在 router 里标记 qmt_cb_daily_coverage_empty 但 lake_adapter 仍尝试走 QMT）。
+C. 必须明确评估每一项 finding 是否影响当前正在后台运行的 data_lake_updater.py --mode bootstrap --start-date 2014-01-01（写入 D:\QuantDataLake\cn_daily_v1），并在 summary 开头注明 [BOOTSTRAP_IMPACT: NONE] 或 [BOOTSTRAP_IMPACT: REPULL_TABLE:<表名>] 或 [BOOTSTRAP_IMPACT: RESTART_REQUIRED]。
+
+【红线约束】
+- 严禁访问 8001/8003 交易端口，严禁下单/撤单/转账/改账本；
+- 严禁修改任何文件、严禁触碰 D:\QuantDataLake\cn_daily_v1、严禁 git commit/push；
+- 只读核查本机代码及必要时只读调用 QMT 8002 / Tushare 单样本验证字段与单位。
+
+【输出格式（gate=strict 强制要求）】
+严禁输出 APPROVE 或 RETURN 裁决词。你的最终回复必须是严格合法的单个 JSON 对象（不要在 JSON 外输出任何多余文字或解释），结构如下：
+{"findings": [{"id": "SCH-001", "severity": "P0|P1|P2", "rule_id": "schema_unit_mismatch|missing_derived_cols|sort_order_mismatch|profile_router_drift|...", "file_and_line": "file.py:123", "real_trigger": "具体复现触发路径", "repro_cmd": "安全只读复现命令或空字符串", "depends_on_unrealistic_tamper": false, "summary": "[BOOTSTRAP_IMPACT: ...] 精确问题描述与修复建议"}]}
+
+只汇报实测证据（运行过的命令、真实输出、精确文件路径与行号）。严禁输出“既不肯定也不否定”的模棱两可总结，严禁拿通用理论免责声明代替实测结论；能确认通过的明确写通过，已证实失败的给出根因，确实未测到的明确列出未测项和阻断原因。
